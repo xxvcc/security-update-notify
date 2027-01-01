@@ -14,6 +14,7 @@ import (
 
 	"github.com/xxvcc/security-update-notify/internal/filetrust"
 	"github.com/xxvcc/security-update-notify/internal/osrel"
+	"github.com/xxvcc/security-update-notify/internal/recheck"
 	"github.com/xxvcc/security-update-notify/internal/version"
 )
 
@@ -263,8 +264,15 @@ func (i *Installer) Install(ctx context.Context, options Options) (result Result
 	if err != nil {
 		return Result{}, err
 	}
+	// Only preserve a pending escalation across an uninterrupted tiered
+	// configuration. Switching back must not revive an old deadline.
+	if !plan.originalTiered || plan.values["DEDUP_MODE"] != "tiered" {
+		if err := i.cancelPendingRecheck(b); err != nil {
+			return Result{}, failure("cancel pending urgent recheck", err)
+		}
+	}
 	if !options.ConfigureOnly {
-		if err := i.verifyBackendPolicyFile(ctx, plan); err != nil {
+		if err := i.verifyBackendPolicyFile(ctx, &plan); err != nil {
 			return Result{}, err
 		}
 	}
@@ -300,6 +308,7 @@ func (i *Installer) Install(ctx context.Context, options Options) (result Result
 		}
 	}
 	return Result{
+		Summary: i.settingsSummary(ctx, plan, options),
 		Upgrade: plan.upgrade, Backend: plan.backend, SupportTier: plan.supportTier,
 		PreviousVersion: previousVersion, BackupDir: b.dir, CredentialStorage: storage,
 		PostInstallTest: postInstallTest, PostInstallDoctor: postInstallDoctor,
@@ -507,7 +516,7 @@ func (i *Installer) enableAndVerifyUnits(ctx context.Context, plan installPlan, 
 			return failure("verify systemd units", errors.New("systemd-analyze is required"))
 		}
 		if err := i.requiredCommandContext(ctx, "verify systemd units", Command{
-			Name: "systemd-analyze", Args: []string{"verify", ServicePath, TimerPath}, Timeout: 30 * time.Second,
+			Name: "systemd-analyze", Args: []string{"verify", ServicePath, TimerPath, recheck.PathFile, recheck.ServiceFile}, Timeout: 30 * time.Second,
 		}); err != nil {
 			return err
 		}

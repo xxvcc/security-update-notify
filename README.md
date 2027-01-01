@@ -58,7 +58,7 @@ SUN 自动完成安全更新，并把真正需要管理员介入的状态整理�
 - 检查自动更新策略、timer 激活状态、软件源元数据和包管理器一致性。
 - 支持中文或英文界面与通知，不在同一界面混排。
 - 支持交互式安装、配置复用、非交互部署和签名自升级。
-- 新安装默认分级提醒。重要异常每天提醒，普通维护每 3 天提醒，SUN 每个新版本提醒一次。
+- 新安装默认使用[智能分级提醒](docs/operations.md#重复提醒策略)。普通重启每 3 天提醒，重要问题每天提醒。确认紧急故障后，30 分钟、2 小时各复查一次，之后每 4 小时复查，恢复后停止。升级保留原设置。
 - 仅发起必要的出站 HTTPS 请求，没有 Web 面板或远程命令入口。
 
 ## 工作方式
@@ -200,7 +200,7 @@ sudo security-update-notify uninstall --purge-config
 | `NOTIFY_CHANNELS` | `telegram` | `telegram`、`feishu` 或两者 |
 | `NOTIFY_LANG` | `zh` | 通知语言 |
 | `INCLUDE_PUBLIC_IP` | `1` | 是否在通知中显示出口 IP |
-| `NOTIFY_RECOVERY` | `0` | 确认恢复后通知此前收到告警的目标 |
+| `NOTIFY_RECOVERY` | 分级 `1`，其他 `0` | 分级模式只通知收到过重要或紧急告警的目标 |
 | `SUMMARY_DAYS` | `0` | 正常摘要间隔天数，0 关闭 |
 | `DEDUP_MODE` | `tiered` | `tiered`、`once`、`daily` 或 `interval` |
 | `PENDING_ALERT_DAYS` | `3` | 补丁持续滞留多久后告警 |

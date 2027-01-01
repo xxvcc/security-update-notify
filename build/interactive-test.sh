@@ -387,6 +387,9 @@ assert_eq "$(api_count telegram_send)" 1 "default Telegram preflight send count"
 assert_contains /etc/security-update-notify/telegram.env "TELEGRAM_CHAT_ID='$telegram_chat_id'"
 assert_contains /etc/security-update-notify/telegram.env "DEDUP_MODE='interval'"
 assert_contains /etc/security-update-notify/telegram.env "DEDUP_INTERVAL_DAYS='5'"
+assert_contains "$TMP/telegram.out" '提醒策略  每 5 天一次'
+assert_contains "$TMP/telegram.out" '安装后自检  已跳过'
+assert_contains "$TMP/telegram.out" '每日例行检查  08:45'
 assert_contains /etc/systemd/system/security-update-notify.timer 'OnCalendar=*-*-* 08:45:00'
 [[ -L /etc/systemd/system/timers.target.wants/security-update-notify.timer ]] || fail "timer was not enabled"
 [[ -e "$MOCK_STATE/timer-active" ]] || fail "timer was not started"
@@ -517,6 +520,7 @@ echo "### Menu configuration shares the PTY reader and preserves hidden input"
 reset_api_log
 run_pty 0 "$TMP/menu-configure.out" \
   --step visible 'Select [0-9] (Enter redraws the menu): ' $'4\n' \
+  --step visible 'Select [0-4]: ' $'1\n' \
   --step visible 'Change receiving platforms? [y/N]: ' $'n\n' \
   --step visible 'Change Telegram settings? [y/N]: ' $'y\n' \
   --step hidden 'Telegram Bot Token (input hidden): ' "$menu_config_secret"$'\n' \
@@ -532,7 +536,36 @@ assert_not_contains "$TMP/menu-configure.out" "$menu_config_secret"
 assert_eq "$(api_count telegram_get_me)" 1 "menu configure Telegram getMe count"
 assert_eq "$(api_count telegram_send)" 1 "menu configure Telegram preflight send count"
 assert_contains /etc/security-update-notify/telegram.env "TELEGRAM_CHAT_ID='$menu_config_chat_id'"
+
+echo "### Menu preference changes avoid credential prompts and test messages"
+reset_api_log
+run_pty 0 "$TMP/menu-policy.out" \
+  --step visible 'Select [0-9]' $'4\n' \
+  --step visible 'Select [0-4]' $'2\n' \
+  --step visible 'Select [3]' $'4\n' \
+  -- /usr/local/sbin/sun --lang en
+assert_contains "$TMP/menu-policy.out" 'Current reminder policy: Every 5 days'
+assert_contains /etc/security-update-notify/telegram.env "DEDUP_MODE='tiered'"
+assert_contains /etc/security-update-notify/telegram.env "NOTIFY_RECOVERY='0'"
+run_pty 0 "$TMP/menu-recovery.out" \
+  --step visible 'Select [0-9]' $'4\n' \
+  --step visible 'Select [0-4]' $'4\n' \
+  --step visible 'Notify when an important or critical issue has been resolved?' $'y\n' \
+  -- /usr/local/sbin/sun --lang en
+assert_contains /etc/security-update-notify/telegram.env "NOTIFY_RECOVERY='1'"
+assert_eq "$(sha256sum /etc/systemd/system/security-update-notify.timer | awk '{print $1}')" "$timer_sha" "preference changes preserved the daily check"
 config_sha="$(sha256sum /etc/security-update-notify/telegram.env | awk '{print $1}')"
+run_pty 0 "$TMP/menu-time.out" \
+  --step visible 'Select [0-9]' $'4\n' \
+  --step visible 'Select [0-4]' $'3\n' \
+  --step visible 'Daily check time HH:MM [08:45]' $'10:24\n' \
+  -- /usr/local/sbin/sun --lang en
+assert_contains /etc/systemd/system/security-update-notify.timer 'OnCalendar=*-*-* 10:24:00'
+timer_sha="$(sha256sum /etc/systemd/system/security-update-notify.timer | awk '{print $1}')"
+assert_eq "$(sha256sum /etc/security-update-notify/telegram.env | awk '{print $1}')" "$config_sha" "time change preserved notification settings"
+assert_eq "$(api_count telegram_get_me)" 0 "preference changes skipped Telegram checks"
+assert_eq "$(api_count telegram_send)" 0 "preference changes skipped Telegram tests"
+assert_eq "$(sha256sum /usr/local/sbin/security-update-notify | awk '{print $1}')" "$binary_sha" "preference changes preserved the binary"
 
 echo "### Human-style failed upgrade rolls the installation back"
 run_pty 1 "$TMP/rollback.out" \
@@ -582,9 +615,13 @@ run_pty 0 "$TMP/dual-default.out" \
   --step hidden '飞书 App Secret / Feishu App Secret（输入隐藏）:' "$dual_feishu_secret"$'\n' \
   --step visible '每日检查时间 HH:MM' $'\n' \
   --step visible '1) 仅一次' $'\n' \
+  --step visible '重要或紧急故障恢复后发送通知？ [Y/n]' $'\n' \
   --step visible '确认飞书接收人可用？' $'\n' \
   --step visible '请选择飞书接收人编号:' $'1\n' \
   -- "$runtime" install --lang zh --skip-post-install-check --include-public-ip 0
+assert_contains /etc/security-update-notify/telegram.env "DEDUP_MODE='tiered'"
+assert_contains /etc/security-update-notify/telegram.env "NOTIFY_RECOVERY='1'"
+assert_contains "$TMP/dual-default.out" '恢复通知  已开启（重要或紧急故障）'
 assert_contains "$TMP/dual-default.out" 'Telegram 测试消息已发送。'
 assert_contains "$TMP/dual-default.out" '飞书接收人测试消息已发送。'
 assert_not_contains "$TMP/dual-default.out" "$dual_telegram_secret"
@@ -610,6 +647,7 @@ run_pty 0 "$TMP/feishu-default.out" \
   --step hidden '飞书 App Secret / Feishu App Secret（输入隐藏）:' "$feishu_secret"$'\n' \
   --step visible '每日检查时间 HH:MM' $'\n' \
   --step visible '1) 仅一次' $'\n' \
+  --step visible '重要或紧急故障恢复后发送通知？ [Y/n]' $'\n' \
   --step visible '确认飞书接收人可用？' $'\n' \
   --step visible '请选择飞书接收人编号:' $'9\n' \
   --step visible '请选择飞书接收人编号:' $'1\n' \
@@ -632,6 +670,7 @@ run_pty 0 "$TMP/feishu-skip.out" \
   --step hidden '飞书 App Secret / Feishu App Secret（输入隐藏）:' "$skip_feishu_secret"$'\n' \
   --step visible '每日检查时间 HH:MM' $'\n' \
   --step visible '1) 仅一次' $'\n' \
+  --step visible '重要或紧急故障恢复后发送通知？ [Y/n]' $'\n' \
   --step visible '请选择飞书接收人编号:' $'1\n' \
   -- "$runtime" install --lang zh --skip-notify-test --skip-post-install-check --include-public-ip 0
 assert_not_contains "$TMP/feishu-skip.out" '确认飞书接收人可用？'
@@ -649,6 +688,7 @@ run_pty 0 "$TMP/explicit-send.out" \
   --step visible 'Telegram Chat ID:' "$explicit_chat_id"$'\n' \
   --step visible '每日检查时间 HH:MM' $'\n' \
   --step visible '1) 仅一次' $'\n' \
+  --step visible '重要或紧急故障恢复后发送通知？ [Y/n]' $'\n' \
   -- "$runtime" install --lang zh --skip-notify-test --send-test \
     --skip-post-install-check --include-public-ip 0
 assert_not_contains "$TMP/explicit-send.out" "$explicit_secret"

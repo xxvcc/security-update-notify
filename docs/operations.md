@@ -8,16 +8,31 @@
 
 | 模式 | 行为 |
 | --- | --- |
-| `tiered` | 新安装默认使用。自动更新机制异常、更新阻塞和支持期结束每天提醒，常规重启与补丁滞留每 3 天提醒。 |
+| `tiered` | 新安装默认使用。按问题类别和接收目标分别计时，按本次到期的最高等级合并发送。 |
 | `once` | 同一个告警只发送一次，直到状态变化（旧名 `always`，仍兼容接受）。 |
 | `daily` | 同一个告警每天最多发送一次。 |
 | `interval` | 同一个告警每 N 天发送一次，默认 `3` 天。 |
+
+### 智能分级提醒
+
+| 等级 | 举例 | 持续未解决时 |
+| --- | --- | --- |
+| 信息 | SUN 新版本 | 每个版本一次 |
+| 普通 | 需要重启、服务重启、达到提醒阈值的待装补丁 | 首次发现及每 3 个本地日历日 |
+| 重要 | 更新受阻、检查失败、系统已过支持期、超期重启 | 当次及之后每天 |
+| 紧急 | 确认自动更新已停止、重复安装失败且仍有重要或高危补丁、复查确认软件包损坏 | 确认时立即提醒，30 分钟和 2 小时后复查，之后每 4 小时复查 |
+
+以首次报告整机重启为第 0 天，默认在第 0、3、6 天提醒。持续到第 7 天时升级为重要，当天提醒，以后每天提醒。`RESTART_ALERT_DAYS=0` 可关闭这项升级。收到提醒后可安排维护窗口。SUN 不会自动重启主机或服务。
+
+首次明确发现软件包不完整或依赖损坏，先按重要问题报告，30 分钟后再确认。单次查询超时、网络故障或反复读到同一次失败记录不会单独触发紧急提醒。加密复查从检查发现问题时开始，日常检查之间新出现的故障要等到下次检查才能发现。只有仍存在且到期的问题才会重复提醒，错过的时点不会逐条补发。
+
+正常每天按原计划检查。`recheck.at` 保存下一次复查时间，systemd 只在需要复查时启动临时等待进程，到期调用原检查服务，沿用同一把锁。停止 SUN 每日定时器会暂停复查，重新启动时读取保留的截止时间。问题解除或切出分级模式后结束复查。可运行 `systemctl status security-update-notify-recheck.path` 和 `journalctl -u security-update-notify-recheck.service` 查看状态与日志。
 
 升级保留已有策略。即使有持续告警，每个接收目标对同一 SUN 新版本也只提醒一次。`--no-dedupe` 可显式重发。`tiered` 使用简洁消息。定时检查只有在至少一个渠道需要实际投递时才查询公网 IP，`INCLUDE_PUBLIC_IP=0` 可完全关闭。
 
 如果某个渠道的提醒记录损坏，SUN 会报告状态错误，暂停该渠道的摘要和版本提醒，仍会尝试发送到期的维护告警。请先检查该渠道的 `reminders.<channel>.json` 文件和目录权限。
 
-`NOTIFY_RECOVERY=1` 只在全部相关检查确认恢复后，向实际收到过本轮异常的目标发送一次恢复通知。`SUMMARY_DAYS=30` 会在第一次确认正常时发摘要，此后间隔至少 30 天，设为 `0` 可关闭。恢复与摘要均默认关闭。两者同时到期时合并发送，恢复优先。安装选项为 `--notify-recovery BOOL` 和 `--summary-days N`。
+`NOTIFY_RECOVERY=1` 只在全部相关检查确认恢复后，向实际收到过本轮异常的目标发送一次恢复通知。`SUMMARY_DAYS=30` 会在第一次确认正常时发摘要，此后间隔至少 30 天，设为 `0` 可关闭。新安装的分级模式默认只通知重要或紧急问题的恢复，仍有其他问题时会注明。其他模式默认关闭恢复通知。摘要默认关闭。两者同时到期时合并发送，恢复优先。安装选项为 `--notify-recovery BOOL` 和 `--summary-days N`。
 
 ## 本机状态和预览
 
@@ -25,7 +40,7 @@
 
 APT 的 `needrestart` 仅报告内核变化时，`risks` 会包含 `kernel`。没有明确的整机重启标记时，`reboot_required` 为 `null`。只有实际报告服务时，`service_restart` 才为真。补丁状态无法读取或保存时，即使通知投递成功，检查仍记为不完整。
 
-`status.json` 保存运行起止、连续失败和原因、待装数量、重启状态以及分渠道投递结果。`reminders.<channel>.json` 保存接收目标指纹、告警状态、版本和摘要时间。文件位于 `/var/lib/security-update-notify`，不保存通知正文或令牌。`run --dry-run` 保留第一行 `HASH`，同时说明当前状态和各渠道预计决策。预览不刷新 SUN 版本、不投递、不写入状态。`test --channel telegram` 和 `test --channel feishu` 单独验证投递。
+`status.json` 保存运行起止、连续失败和原因、待装数量、重启状态以及分渠道投递结果。`incidents.json` 保存未结问题的类别、等级和时间。`reminders.<channel>.json` 保存接收目标指纹、分项投递记录、版本和摘要时间。文件位于 `/var/lib/security-update-notify`，不保存通知正文或令牌。`run --dry-run` 保留第一行 `HASH`，同时说明当前状态和各渠道预计决策。预览不刷新 SUN 版本、不投递、不写入状态。`test --channel telegram` 和 `test --channel feishu` 单独验证投递。
 
 双发时每个渠道有独立状态：Telegram 成功而飞书失败时，下一次只重试飞书，不会重复发送 Telegram。
 
@@ -70,6 +85,9 @@ APT 的 `needrestart` 仅报告内核变化时，`risks` 会包含 `kernel`。�
 /etc/systemd/system/security-update-notify.service
 /etc/systemd/system/security-update-notify.service.d/credentials.conf  # 使用加密飞书凭据时
 /etc/systemd/system/security-update-notify.timer
+/etc/systemd/system/security-update-notify-recheck.path
+/etc/systemd/system/security-update-notify-recheck.service
+/etc/systemd/system/security-update-notify.timer.wants/security-update-notify-recheck.path
 /etc/systemd/system/timers.target.wants/security-update-notify.timer   # systemd 持久 enablement 链接
 /run/systemd/system/timers.target.wants/security-update-notify.timer   # 仅升级旧 runtime enablement 时可能存在
 /var/lib/systemd/timers/stamp-security-update-notify.timer             # systemd 的 Persistent timer 状态

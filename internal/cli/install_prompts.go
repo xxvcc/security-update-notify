@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-
 	"strings"
 )
 
@@ -105,12 +104,15 @@ func (c *installCommand) promptDefault(lang, zhLabel, enLabel, defaultValue stri
 }
 
 func (c *installCommand) promptCheckTime(lang, defaultValue string) (string, error) {
+	c.say(c.console.out, lang,
+		"按服务器本地时间每日例行检查。没有问题时默认不发消息，智能分级模式会额外复查紧急故障。",
+		"The daily check uses server local time. Healthy checks are silent by default. Smart reminders also recheck critical problems.")
 	for {
 		value, err := c.promptDefault(lang, "每日检查时间 HH:MM", "Daily check time HH:MM", defaultValue)
 		if err != nil {
 			return "", err
 		}
-		if validCLICheckTime(value) {
+		if validCLICheckTime(value) || (defaultValue == "" && value == "") {
 			return value, nil
 		}
 		c.say(c.console.errOut, lang,
@@ -159,12 +161,58 @@ func (c *installCommand) promptFeishuSettings(lang string) (string, error) {
 		"1", "1", "2", "3", "4")
 }
 
-func (c *installCommand) promptDedupMode(lang string) (string, error) {
-	c.say(c.console.out, lang, "相同告警重复提醒模式:", "Same-alert reminder mode:")
-	return c.promptMenuChoice(lang,
-		"1) 仅一次  2) 每天一次  3) 每 N 天一次  4) 按重要程度提醒（推荐） [4]:",
-		"1) Once  2) Daily  3) Every N days  4) By priority (recommended) [4]:",
-		"4", "1", "2", "3", "4")
+func (c *installCommand) promptDedupMode(lang, current string) (string, error) {
+	defaultChoice := "4"
+	switch current {
+	case "once", "always":
+		defaultChoice = "1"
+	case "daily":
+		defaultChoice = "2"
+	case "interval":
+		defaultChoice = "3"
+	}
+	for {
+		c.say(c.console.out, lang, "同一问题持续存在时，如何提醒？", "How often should SUN remind you about an unresolved issue?")
+		c.say(c.console.out, lang, "  1) 仅一次", "  1) Once")
+		c.say(c.console.out, lang, "  2) 每天一次", "  2) Daily")
+		c.say(c.console.out, lang, "  3) 每 N 天一次（默认 3 天）", "  3) Every N days (default 3)")
+		c.say(c.console.out, lang, "  4) 智能分级提醒（推荐）", "  4) Smart reminders by severity (recommended)")
+		c.say(c.console.out, lang, "     信息只发一次，普通每 3 天，重要每天。", "     Informational alerts once, normal alerts every 3 days, important alerts daily.")
+		c.say(c.console.out, lang, "     紧急故障首次提醒后，30 分钟、2 小时各复查一次，之后每 4 小时复查。", "     Critical issues are rechecked 30 minutes and 2 hours after the first alert, then every 4 hours.")
+		c.say(c.console.out, lang, "     复查仍有问题才再提醒，发现情况恶化及时提醒，恢复后停止。", "     Repeat only if the issue persists. Alert on worsening and stop when resolved.")
+		fmt.Fprintf(c.console.out, "%s [%s]: ", c.pick(lang, "请选择", "Select"), defaultChoice)
+		choice, err := c.readPromptLine(lang)
+		if err != nil {
+			return "", err
+		}
+		choice = strings.TrimSpace(choice)
+		if choice == "" {
+			choice = defaultChoice
+		}
+		switch choice {
+		case "1":
+			if current == "once" || current == "always" {
+				return "once", nil
+			}
+			ok, err := c.promptYesNo(lang,
+				"仅一次模式下，紧急故障持续存在也不会重复提醒。确认选择？[y/N]: ",
+				"Once mode will not repeat alerts even for unresolved critical issues. Continue? [y/N]: ", false)
+			if err != nil {
+				return "", err
+			}
+			if ok {
+				return "once", nil
+			}
+		case "2":
+			return "daily", nil
+		case "3":
+			return "interval", nil
+		case "4":
+			return "tiered", nil
+		default:
+			c.say(c.console.errOut, lang, "无效选择，请重新输入。", "Invalid choice. Try again.")
+		}
+	}
 }
 
 func (c *installCommand) promptTemporaryFailureChoice(lang string) (string, error) {

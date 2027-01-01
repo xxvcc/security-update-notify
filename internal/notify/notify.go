@@ -12,6 +12,12 @@ import (
 type Message struct {
 	Compact, Urgent            bool
 	Notice                     string
+	Severity                   string // info, normal, important, critical；空值沿用旧版格式
+	SinceUnix                  int64  // 本轮问题首次发现时间
+	ObservedUnix               int64  // 本次观测时间
+	NextUnix                   int64  // 下次提醒或复查时间，0 表示不展示
+	NextRecheck                bool   // 下次为主动复查
+	Recovered                  bool   // 同时有其他重大问题解除
 	Test                       bool
 	HealthEnabled, HealthKnown bool
 	EolEnabled, EolKnown       bool
@@ -70,20 +76,15 @@ func (m Message) compactText() string {
 	if m.IncludePublicIP {
 		identity += " · " + m.PublicIP
 	}
+	if m.Compact && (m.Severity != "" || m.Recovered || m.Notice == "recovery" && m.SinceUnix > 0) {
+		return m.reminderText(title, identity, en)
+	}
 	lines := []string{title}
 	if m.UpdateAvailable {
 		lines = append(lines, m.releaseLine(en))
 	}
 	lines = append(lines, identity)
-	if m.RebootRequired {
-		lines = append(lines, pick(en, "需要整机重启", "Full reboot required"))
-	}
-	if m.KernelAttention {
-		lines = append(lines, pick(en, "内核状态已变化，请核对重启需求", "Kernel change detected. Check whether a reboot is needed."))
-	}
-	if m.RestartAttention {
-		lines = append(lines, pick(en, "有服务或进程需要重启", "Services or processes need restarting"))
-	}
+	lines = m.appendRestartLines(lines, en)
 	if m.Alert && (m.RebootRequired || m.RestartAttention || m.HealthAttention || m.EolAttention || m.PatchAttention) {
 		lines = append(lines, m.recommendation())
 	}
@@ -97,6 +98,19 @@ func (m Message) compactText() string {
 		lines = append(lines, pick(en, "查看详情请运行 sudo security-update-notify doctor", "For details run sudo security-update-notify doctor"))
 	}
 	return strings.Join(lines, "\n")
+}
+
+func (m Message) appendRestartLines(lines []string, en bool) []string {
+	if m.RebootRequired {
+		lines = append(lines, pick(en, "需要整机重启", "Full reboot required"))
+	}
+	if m.KernelAttention {
+		lines = append(lines, pick(en, "内核状态已变化，请核对重启需求", "Kernel change detected. Check whether a reboot is needed."))
+	}
+	if m.RestartAttention {
+		lines = append(lines, pick(en, "有服务或进程需要重启", "Services or processes need restarting"))
+	}
+	return lines
 }
 
 // hostBlock 复刻 "主机/系统/后端/内核/时间" 段（含可选公网 IP 行），两种语言共用。

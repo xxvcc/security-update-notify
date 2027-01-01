@@ -14,6 +14,7 @@ import (
 	"github.com/xxvcc/security-update-notify/internal/filetrust"
 	"github.com/xxvcc/security-update-notify/internal/installer/policybackup"
 	runlock "github.com/xxvcc/security-update-notify/internal/lock"
+	"github.com/xxvcc/security-update-notify/internal/recheck"
 	"github.com/xxvcc/security-update-notify/internal/sysexec"
 )
 
@@ -194,6 +195,16 @@ func Uninstall(opts Options) (report Report, returnErr error) {
 	if result := run("systemctl", "disable", "--now", timerUnit); systemctlCleanupFailed(result, "disable", timerUnit) {
 		report.SystemctlFailureCount++
 	}
+	// PartOf normally stops both helpers with the timer. Also cover an
+	// incomplete installation or a timer that failed to disable.
+	for _, unit := range []string{recheck.PathFile, recheck.ServiceFile} {
+		if info, _ := logicalEntryInfo(root, unit); info != nil {
+			name := filepath.Base(unit)
+			if result := run("systemctl", "stop", name); systemctlCleanupFailed(result, "stop", name) {
+				report.SystemctlFailureCount++
+			}
+		}
+	}
 	if result := run("systemctl", "stop", serviceUnit); systemctlCleanupFailed(result, "stop", serviceUnit) {
 		report.SystemctlFailureCount++
 	}
@@ -216,6 +227,17 @@ func Uninstall(opts Options) (report Report, returnErr error) {
 	}
 	if _, err := removeLogicalSymlinkTarget(root, aliasPath, aliasTarget); err != nil {
 		errs = append(errs, fmt.Errorf("remove command alias %s: %w", aliasPath, err))
+	}
+	if _, err := removeLogicalSymlinkTarget(root, recheck.WantsLink, recheck.WantsTarget); err != nil {
+		errs = append(errs, fmt.Errorf("remove urgent recheck dependency: %w", err))
+	}
+	if err := removeLogicalEmptyDirectory(root, recheck.WantsDir); err != nil {
+		errs = append(errs, fmt.Errorf("remove empty timer dependency directory: %w", err))
+	}
+	for _, logical := range []string{recheck.PathFile, recheck.ServiceFile} {
+		if err := removeTrustedLogicalRegularFile(root, logical); err != nil {
+			errs = append(errs, fmt.Errorf("remove %s: %w", logical, err))
+		}
 	}
 	for _, logical := range []string{
 		"/etc/systemd/system/security-update-notify.service",
@@ -243,6 +265,8 @@ func Uninstall(opts Options) (report Report, returnErr error) {
 	if opts.PurgeConfig {
 		purgeErrs := purge(root, &report)
 		errs = append(errs, purgeErrs...)
+	} else if err := removeTrustedLogicalRegularFile(root, recheck.StatePath); err != nil {
+		errs = append(errs, fmt.Errorf("remove urgent recheck deadline: %w", err))
 	}
 	return report, errors.Join(errs...)
 }

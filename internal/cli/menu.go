@@ -19,11 +19,12 @@ type menuCommand struct {
 	out     io.Writer
 	errOut  io.Writer
 
-	geteuid   func() int
-	stdinTTY  func() bool
-	stdoutTTY func() bool
-	stderrTTY func() bool
-	dispatch  func([]string) int
+	geteuid     func() int
+	stdinTTY    func() bool
+	stdoutTTY   func() bool
+	stderrTTY   func() bool
+	dispatch    func([]string) int
+	editSetting func(notificationSetting) int
 }
 
 type menuActionResult struct {
@@ -67,6 +68,12 @@ func menuModeWithSystemd(ver string, args []string, systemdQuery run.SystemdQuer
 	}
 	command.dispatch = func(actionArgs []string) int {
 		return mainWithSystemdAndReader(ver, actionArgs, systemdQuery, reader)
+	}
+	command.editSetting = func(setting notificationSetting) int {
+		editor := defaultInstallCommandWithReader(reader)
+		editor.runtimeVersion = ver
+		editor.setting = setting
+		return editor.run([]string{"--lang", string(command.lang)}, true)
 	}
 	return command.run()
 }
@@ -188,7 +195,7 @@ func (m *menuCommand) runChoice(choice string) menuActionResult {
 	case "3":
 		return m.runAction([]string{"doctor", "--wait-lock", "60", "--lang", lang}, false)
 	case "4":
-		return m.runAction([]string{"configure", "notifications", "--lang", lang}, true)
+		return m.notificationSettings()
 	case "5":
 		return m.testNotifications()
 	case "6":

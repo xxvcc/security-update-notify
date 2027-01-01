@@ -9,6 +9,7 @@ import (
 	"net/mail"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -36,6 +37,7 @@ const (
 )
 
 type patchCollectOptions struct {
+	DNFInstallTimer bool
 	PersistState    bool
 	ForceSelfUpdate bool
 	SkipSelfUpdate  bool
@@ -51,21 +53,28 @@ func collectPatchWatchdog(cfg *config.Config, be string, restart backend.Restart
 		opts.LatestRelease = dist.LatestRelease
 	}
 	pending, pendingObservation, blocked, issues := collectPackageFacts(cfg, be, opts.Now)
+	if be == "dnf" && opts.DNFInstallTimer {
+		// DNF4's install service overrides apply_updates, but still reads
+		// the security-only and reboot policies from automatic.conf.
+		issues = slices.DeleteFunc(issues, func(issue watchdog.Issue) bool {
+			return issue.Code == "dnf-apply-updates-disabled"
+		})
+	}
 	if restart.ProbeIssue != "" {
 		issues = append(issues, restartProbeIssue(restart.ProbeIssue))
 	}
 	store := statefile.Store{Dir: stateDirPath()}
 	now := opts.Now.Unix()
 
-	pendingAge, err := trackedAgeDays(store, "pending-security.first_seen", pendingObservation, now, opts.PersistState)
+	pendingAge, pendingSince, err := trackedAgeDays(store, "pending-security.first_seen", pendingObservation, now, opts.PersistState)
 	if err != nil {
 		issues = append(issues, stateIssue())
 	}
-	rebootAge, err := trackedAgeDays(store, "reboot-required.first_seen", observationFor(restart.RebootRequired, restart.ProbeIssue == ""), now, opts.PersistState)
+	rebootAge, rebootSince, err := trackedAgeDays(store, "reboot-required.first_seen", observationFor(restart.RebootRequired || cfg.Get("DEDUP_MODE") == "tiered" && restart.KernelAttention, restart.ProbeIssue == ""), now, opts.PersistState)
 	if err != nil {
 		issues = append(issues, stateIssue())
 	}
-	serviceAge, err := trackedAgeDays(store, "service-restart.first_seen", observationFor(restart.ServiceRestart(), restart.ProbeIssue == ""), now, opts.PersistState)
+	serviceAge, serviceSince, err := trackedAgeDays(store, "service-restart.first_seen", observationFor(restart.ServiceRestart(), restart.ProbeIssue == ""), now, opts.PersistState)
 	if err != nil {
 		issues = append(issues, stateIssue())
 	}
@@ -74,12 +83,14 @@ func collectPatchWatchdog(cfg *config.Config, be string, restart backend.Restart
 	if stateErr != nil {
 		issues = append(issues, stateIssue())
 	}
-	return watchdog.CheckPatch(watchdog.PatchInput{
+	patch := watchdog.CheckPatch(watchdog.PatchInput{
 		Pending: pending, PendingAgeDays: pendingAge, PendingAlertDays: nonNegativeConfig(cfg, "PENDING_ALERT_DAYS", 3),
 		BlockedPackages: blocked, Issues: dedupeIssues(issues),
 		RebootAgeDays: rebootAge, ServiceAgeDays: serviceAge, RestartAlertDays: nonNegativeConfig(cfg, "RESTART_ALERT_DAYS", 7),
 		CurrentVersion: currentVersion, LatestVersion: latest, SelfUpdateAvailable: updateAvailable, SelfUpdateCheckErr: updateErr != nil,
-	}), pending
+	})
+	patch.RebootSince, patch.ServiceSince, patch.PendingSince = rebootSince, serviceSince, pendingSince
+	return patch, pending
 }
 
 func collectPackageFacts(cfg *config.Config, be string, now time.Time) (watchdog.Pending, statefile.Observation, []string, []watchdog.Issue) {
@@ -144,17 +155,31 @@ func collectAPTPackageFactsObserved(healthEnabled bool, now time.Time, stale int
 		issues = append(issues, watchdog.CheckAPTPolicy(aptConfig.Stdout, aptDailyEnabled)...)
 	}
 	dpkgAudit := sysexec.RunTimeout(patchCommandTimeout, "dpkg", "--audit")
-	if dpkgAudit.Code != 0 || commandOutputIncomplete(dpkgAudit) || strings.TrimSpace(dpkgAudit.Stdout+dpkgAudit.Stderr) != "" {
+	if dpkgAudit.Code != 0 || commandOutputIncomplete(dpkgAudit) || strings.TrimSpace(dpkgAudit.Stderr) != "" {
+		issues = append(issues, watchdog.Issue{Code: "dpkg-query-failed", ZH: "无法确认 dpkg 软件包状态，请运行 dpkg --audit", EN: "Could not verify dpkg package state. Run dpkg --audit."})
+	} else if strings.TrimSpace(dpkgAudit.Stdout) != "" {
 		issues = append(issues, watchdog.Issue{Code: "dpkg-audit", ZH: "dpkg 报告未完成或损坏的软件包状态，请运行 dpkg --audit", EN: "dpkg reports incomplete or broken package state; run dpkg --audit"})
 	}
 	// Plain check takes dpkg's frontend lock. Simulation still reports
 	// broken dependencies without contending with unattended upgrades.
 	aptCheck := sysexec.RunTimeout(patchCommandTimeout, "apt-get", "-s", "check", "-qq")
 	if aptCheck.Code != 0 || commandOutputIncomplete(aptCheck) {
-		issues = append(issues, watchdog.Issue{Code: "apt-check", ZH: "APT 依赖一致性检查失败，请运行 apt-get -s check", EN: "APT dependency consistency check failed. Run apt-get -s check."})
+		issues = append(issues, watchdog.Issue{Code: dependencyCode("apt", aptCheck), ZH: "APT 依赖一致性检查失败，请运行 apt-get -s check", EN: "APT dependency consistency check failed. Run apt-get -s check."})
 	}
 	issues = append(issues, checkAPTRepositoryWithPolicy(now, stale, effectiveAPTConfig)...)
 	return pending, pendingObservation, blocked, issues
+}
+
+// A failed command alone may mean a busy lock, stale metadata or a timeout.
+// Reserve a confirmation check for an explicit dependency diagnostic.
+func dependencyCode(backend string, result sysexec.Result) string {
+	text := strings.ToLower(result.Stdout + "\n" + result.Stderr)
+	if result.Code > 0 && !commandOutputIncomplete(result) &&
+		(backend == "apt" && strings.Contains(text, "unmet dependencies") ||
+			backend == "dnf" && (strings.Contains(text, "unsatisfied dependency") || strings.Contains(text, "missing requires"))) {
+		return backend + "-broken"
+	}
+	return backend + "-check"
 }
 
 func collectDNFPackageFacts(healthEnabled bool) (watchdog.Pending, []string, []watchdog.Issue) {
@@ -229,7 +254,7 @@ func collectDNFPackageFactsObserved(healthEnabled bool) (watchdog.Pending, state
 	}
 	dnfCheck := sysexec.RunTimeout(patchCommandTimeout, runtime.Command, "-q", "check")
 	if dnfCheck.Code != 0 || commandOutputIncomplete(dnfCheck) {
-		issues = append(issues, watchdog.Issue{Code: "dnf-check", ZH: "DNF 软件包一致性检查失败，请运行 dnf check", EN: "DNF package consistency check failed; run dnf check"})
+		issues = append(issues, watchdog.Issue{Code: dependencyCode("dnf", dnfCheck), ZH: "DNF 软件包一致性检查失败，请运行 dnf check", EN: "DNF package consistency check failed; run dnf check"})
 	}
 	return pending, pendingObservation, blocked, issues
 }
@@ -333,7 +358,7 @@ func collectDNF5PackageFactsObserved(healthEnabled bool, runtime dnfRuntime) (wa
 	}
 	dnfCheck := sysexec.RunTimeout(patchCommandTimeout, runtime.Command, "-q", "check")
 	if dnfCheck.Code != 0 || commandOutputIncomplete(dnfCheck) {
-		issues = append(issues, watchdog.Issue{Code: "dnf-check", ZH: "DNF 软件包一致性检查失败，请运行 dnf check", EN: "DNF package consistency check failed; run dnf check"})
+		issues = append(issues, watchdog.Issue{Code: dependencyCode("dnf", dnfCheck), ZH: "DNF 软件包一致性检查失败，请运行 dnf check", EN: "DNF package consistency check failed; run dnf check"})
 	}
 	return pending, pendingObservation, blocked, issues
 }
@@ -495,17 +520,17 @@ func observationFor(active, known bool) statefile.Observation {
 	return statefile.ObservationUnknown
 }
 
-func trackedAgeDays(store statefile.Store, name string, observation statefile.Observation, now int64, persist bool) (int, error) {
+func trackedAgeDays(store statefile.Store, name string, observation statefile.Observation, now int64, persist bool) (int, int64, error) {
 	first, err := store.Observe(name, observation, now, persist)
 	if err != nil || first <= 0 || first > now {
-		return 0, err
+		return 0, 0, err
 	}
 	days := (now - first) / 86400
 	maxInt := int(^uint(0) >> 1)
 	if days > int64(maxInt) {
-		return maxInt, nil
+		return maxInt, first, nil
 	}
-	return int(days), nil
+	return int(days), first, nil
 }
 
 func stateIssue() watchdog.Issue {

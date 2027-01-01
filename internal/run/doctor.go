@@ -343,6 +343,7 @@ func collectDoctorWatchdog(cfg *config.Config, be string, o osrel.OSRelease, res
 	}
 
 	result.patch, result.pending = collectPatchWatchdog(cfg, be, restart, currentVersion, patchCollectOptions{
+		DNFInstallTimer: result.health.InstallTimer,
 		ForceSelfUpdate: true,
 	})
 	result.pendingState = doctorPendingState(be, backendReady, healthEnabled, result.pending, result.patch)

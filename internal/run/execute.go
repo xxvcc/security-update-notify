@@ -13,6 +13,7 @@ import (
 	"github.com/xxvcc/security-update-notify/internal/filetrust"
 	"github.com/xxvcc/security-update-notify/internal/i18n"
 	"github.com/xxvcc/security-update-notify/internal/lock"
+	"github.com/xxvcc/security-update-notify/internal/recheck"
 	"github.com/xxvcc/security-update-notify/internal/textsafe"
 )
 
@@ -166,15 +167,31 @@ func Execute(cfg *config.Config, f DryRunFlags) (code int) {
 	if !out.Attention && !in.RecoveryKnown && !in.Test {
 		decision = "unknown"
 		logEvent(fmt.Sprintf("check unknown backend=%s host=%s recovery_unconfirmed=1", in.Backend, in.Host))
-		return 0
-	}
-	if out.Attention {
+		if cfg.Get("DEDUP_MODE") != "tiered" {
+			if f.recordsRunHistory() {
+				if err := recheck.Set(stateDirPath(), time.Time{}); err != nil {
+					decision = "state_error"
+					return 1
+				}
+			}
+			return 0
+		}
+	} else if out.Attention {
 		logEvent(alertLogLine(*in))
 	} else {
 		logEvent(fmt.Sprintf("check ok backend=%s host=%s no_attention=1 pending_sec=%d", in.Backend, in.Host, in.Pending.Count))
 	}
 	batch := notificationBatch{cfg: cfg, in: *in, out: out, flags: f.Flags, now: time.Now().Unix(), record: rec, factory: senderFor, lookup: fetchPublicIP}
 	decision, code = batch.send(channels, dedup.Hash(maintenanceFields(out, *in)))
+	if f.recordsRunHistory() && (decision != "state_error" || !batch.obs.next.IsZero()) {
+		if err := recheck.Set(stateDirPath(), batch.obs.next); err != nil {
+			fmt.Fprintln(os.Stderr, "Cannot update urgent recheck:", err)
+			if code == 0 {
+				decision = "state_error"
+				code = 1
+			}
+		}
+	}
 	return code
 }
 

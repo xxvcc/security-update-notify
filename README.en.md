@@ -58,7 +58,7 @@ SUN automates security updates and turns the states that genuinely need an admin
 - Checks automatic-update policy, timer activation, repository metadata, and package-manager consistency.
 - Provides a single-language Chinese or English interface and notifications.
 - Supports interactive setup, config reuse, non-interactive deployment, and signed self-upgrade.
-- New installs use daily reminders for critical issues, three-day reminders for routine maintenance, and one notice per SUN release.
+- New installs use [tiered reminders](docs/operations.en.md#duplicate-alert-modes). Routine restarts repeat every three days and important problems daily. SUN rechecks critical faults after 30 minutes and two hours, then every four hours until resolved. Upgrades preserve existing settings.
 - Makes only required outbound HTTPS requests, with no web panel or remote command endpoint.
 
 ## How it works
@@ -203,7 +203,7 @@ See [.env.example](.env.example) for the complete example and defaults. Common s
 | `NOTIFY_CHANNELS` | `telegram` | `telegram`, `feishu`, or both |
 | `NOTIFY_LANG` | `zh` | notification language |
 | `INCLUDE_PUBLIC_IP` | `1` | include the egress IP in notifications |
-| `NOTIFY_RECOVERY` | `0` | Notify previously alerted recipients after confirmed recovery |
+| `NOTIFY_RECOVERY` | `1` for tiered, `0` otherwise | Tiered mode reports confirmed recovery only to recipients of important or critical alerts |
 | `SUMMARY_DAYS` | `0` | Days between healthy summaries, 0 disables |
 | `DEDUP_MODE` | `tiered` | `tiered`, `once`, `daily`, or `interval` |
 | `PENDING_ALERT_DAYS` | `3` | age before a persistent patch backlog alerts |

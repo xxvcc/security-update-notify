@@ -146,7 +146,9 @@ func collectWatchdogWithSystemd(cfg *config.Config, be string, o osrel.OSRelease
 	if truthyLooseDefault(cfg.Get("CHECK_UPDATE_HEALTH"), true) {
 		h = collectHealthWithSystemd(be, staleDays(cfg), query)
 	}
-	patch, p := collectPatchWatchdog(cfg, be, restart, currentVersion, patchCollectOptions{PersistState: persistPatchState, ForceSelfUpdate: forceSelfUpdate, SkipSelfUpdate: skipSelfUpdate})
+	patch, p := collectPatchWatchdog(cfg, be, restart, currentVersion, patchCollectOptions{
+		DNFInstallTimer: h.InstallTimer, PersistState: persistPatchState, ForceSelfUpdate: forceSelfUpdate, SkipSelfUpdate: skipSelfUpdate,
+	})
 	var e watchdog.EOL
 	if truthyLooseDefault(cfg.Get("CHECK_EOL"), true) {
 		if supportEnd := effectiveSupportEnd(o); supportEnd != "" {
@@ -476,6 +478,7 @@ func collectHealthWithSystemd(be string, stale int, systemdQuery SystemdQuery) w
 	var timer, svc string
 	timerEnabled := false
 	var dnfUnit dnfAutomaticUnit
+	var installTimer, usesApplyUpdates bool
 	switch be {
 	case "apt":
 		timer, svc = "apt-daily-upgrade.timer", "apt-daily-upgrade.service"
@@ -487,6 +490,16 @@ func collectHealthWithSystemd(be string, stale int, systemdQuery SystemdQuery) w
 		}
 		dnfUnit = selectDNFAutomaticUnit(runtime.Generation, query.IsEnabled)
 		timer, svc, timerEnabled = dnfUnit.Timer, dnfUnit.Service, dnfUnit.Enabled
+		installTimer = timer == "dnf-automatic-install.timer"
+		usesApplyUpdates = runtime.isDNF5()
+		if !usesApplyUpdates && !installTimer {
+			// DNF4 can run both variants concurrently. Unknown state cannot
+			// establish that apply_updates=no stops automatic installation.
+			if state, ok := query.ShowValue("dnf-automatic-install.timer", "ActiveState"); ok {
+				installTimer = state == "active"
+				usesApplyUpdates = state == "inactive" || state == "failed"
+			}
+		}
 	default:
 		return watchdog.Health{}
 	}
@@ -495,14 +508,15 @@ func collectHealthWithSystemd(be string, stale int, systemdQuery SystemdQuery) w
 	svcResult, svcResultOK := query.ShowValue(svc, "Result")
 	timerActiveState, timerActiveOK := query.ShowValue(timer, "ActiveState")
 	timerActiveState = strings.TrimSpace(timerActiveState)
-	timerActiveKnown := timerActiveOK && timerActiveState != ""
+	timerActiveKnown := timerActiveOK && (timerActiveState == "active" || timerActiveState == "inactive" || timerActiveState == "failed")
 	timerActive := timerActiveKnown && timerActiveState == "active"
+	queryFailed := !lastTsOK || !timerTrigOK || !svcResultOK || !timerActiveKnown
 	health := watchdog.CheckHealth(watchdog.HealthInput{
 		Backend:            be,
 		TimerEnabled:       timerEnabled,
 		TimerActiveKnown:   timerActiveKnown,
 		TimerActive:        timerActive,
-		SystemdQueryFailed: !lastTsOK || !timerTrigOK || !svcResultOK || !timerActiveKnown,
+		SystemdQueryFailed: queryFailed,
 		SvcResult:          svcResult,
 		HaveSvcExit:        lastTs != "",
 		SvcExitEpoch:       parseSystemdTime(lastTs),
@@ -513,6 +527,15 @@ func collectHealthWithSystemd(be string, stale int, systemdQuery SystemdQuery) w
 		Disks:              collectDisks(),
 	})
 	if be == "dnf" {
+		health.InstallTimer = installTimer
+		health.DNFUsesApplyUpdates = usesApplyUpdates && timerEnabled && timerActive && !queryFailed
+		// A stopped generic DNF4 timer is still a finding. Escalating it to
+		// a complete stoppage also requires ruling out the install timer.
+		health.Stopped = health.Stopped && (timer == "dnf-automatic-install.timer" || usesApplyUpdates)
+		for i, d := range health.Details {
+			health.Details[i].ZH = rewriteDNFHealthUnitNames(d.ZH, dnfUnit)
+			health.Details[i].EN = rewriteDNFHealthUnitNames(d.EN, dnfUnit)
+		}
 		health.TxtZH = rewriteDNFHealthUnitNames(health.TxtZH, dnfUnit)
 		health.TxtEN = rewriteDNFHealthUnitNames(health.TxtEN, dnfUnit)
 	}

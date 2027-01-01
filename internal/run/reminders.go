@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 
 	"github.com/xxvcc/security-update-notify/internal/config"
@@ -53,10 +54,11 @@ func (in Input) hasIncident() bool {
 // recipient ID. Commit only after successful delivery. A failed recovery can
 // be retried even if the other platform already received its own recovery.
 type reminderHistory struct {
-	Target   string `json:"target"`
-	Incident bool   `json:"incident,omitempty"`
-	Version  string `json:"version,omitempty"`
-	Summary  int64  `json:"summary,omitempty"`
+	Receipts map[string]receipt `json:"receipts,omitempty"`
+	Target   string             `json:"target"`
+	Incident bool               `json:"incident,omitempty"`
+	Version  string             `json:"version,omitempty"`
+	Summary  int64              `json:"summary,omitempty"`
 }
 
 func readReminders(name, target string) (reminderHistory, error) {
@@ -71,6 +73,11 @@ func readReminders(name, target string) (reminderHistory, error) {
 	if !dedup.ValidFingerprint(previous.Target) || previous.Summary < 0 ||
 		(previous.Version != "" && !validUpgradeLocalVersion(previous.Version)) {
 		return h, fmt.Errorf("invalid reminder history")
+	}
+	for k, r := range previous.Receipts {
+		if !validCategory(k) || r.Since <= 0 || r.Level < normal || r.Level > critical || r.Sent <= 0 {
+			return h, errInvalidHistory
+		}
 	}
 	if previous.Target == target {
 		return *previous, nil
@@ -87,6 +94,7 @@ func (h reminderHistory) save(name string) error {
 }
 
 type notificationBatch struct {
+	obs     observations
 	cfg     *config.Config
 	in      Input
 	out     Output
@@ -157,12 +165,12 @@ func (b *notificationBatch) choose(h reminderHistory, due bool) (string, reminde
 	}
 }
 
-func (b *notificationBatch) message(kind string, showVersion bool) delivery.Message {
-	in := b.in
+func (b *notificationBatch) message(in Input, kind string, showVersion bool) delivery.Message {
 	if b.lookup != nil && !in.IncludePublicIP && truthyLooseDefault(b.cfg.Get("INCLUDE_PUBLIC_IP"), true) {
 		b.in.PublicIP = b.lookup()
 		b.in.IncludePublicIP = true
-		in = b.in
+		in.IncludePublicIP = true
+		in.PublicIP = b.in.PublicIP
 	}
 	in.Patch.UpdateAvailable = showVersion
 	if kind == "recovery" || kind == "summary" {
@@ -174,6 +182,16 @@ func (b *notificationBatch) message(kind string, showVersion bool) delivery.Mess
 
 func (b *notificationBatch) send(channels []string, hash string) (string, int) {
 	decision, code := "silent", 0
+	if err := b.prepare(!b.flags.NoStateWrites); err != nil {
+		fmt.Fprintln(os.Stderr, "Cannot track incidents:", err)
+		if !b.in.hasIncident() {
+			return "state_error", 1
+		}
+		// Preserve pending recovery receipts when the shared observation
+		// file cannot be trusted. Only current positive evidence is usable.
+		b.in.RecoveryKnown = false
+		code = 1
+	}
 	for _, name := range channels {
 		kind, result := b.sendOne(name, hash)
 		b.record.channel(name, result)
@@ -195,11 +213,11 @@ func (b *notificationBatch) send(channels []string, hash string) (string, int) {
 	return decision, code
 }
 
-func (b *notificationBatch) deliveryDue(store *dedup.Store, target, hash string) (dedup.TargetStatus, bool) {
+func (b *notificationBatch) deliveryDue(store *dedup.Store, target, hash string) (dedup.TargetStatus, bool, int64) {
 	lastHash, lastSent := store.ReadLast()
 	mode, interval := reminderMode(b.cfg, b.in)
 	state := store.ReadTargetStatus(target)
-	return state, state == dedup.TargetChanged || dedup.ShouldSend(b.flags.NoDedupe, hash, lastHash, lastSent, b.now, mode, interval)
+	return state, state == dedup.TargetChanged || dedup.ShouldSend(b.flags.NoDedupe, hash, lastHash, lastSent, b.now, mode, interval), lastSent
 }
 
 // Preview uses the same reminder policy but never updates delivery state or
@@ -214,6 +232,15 @@ func (b *notificationBatch) preview() string {
 	if err != nil {
 		return text + "\n" + statusWord(lang, "config_error")
 	}
+	if b.prepare(false) != nil {
+		return text + "\n" + statusWord(lang, "state_error")
+	}
+	// The preview body describes the current findings, even if both
+	// recipients have already seen them. Channel decisions follow below.
+	if b.obs.open != nil && b.in.hasIncident() {
+		_, _, all := b.plan(reminderHistory{}, true, true, 0)
+		text = renderDryRun(Assemble(all))
+	}
 	hash := dedup.Hash(maintenanceFields(b.out, b.in))
 	for _, name := range channels {
 		kind := "config_error"
@@ -222,8 +249,8 @@ func (b *notificationBatch) preview() string {
 			if err != nil {
 				kind = "state_error"
 			} else {
-				_, due := b.deliveryDue(channelStore(name), target, hash)
-				kind, _ = b.choose(h, due)
+				state, due, sent := b.deliveryDue(channelStore(name), target, hash)
+				kind, _, _ = b.plan(h, due, state == dedup.TargetChanged, sent)
 			}
 		}
 		text += "\n" + channelLabel(name) + " · " + statusWord(lang, kind)
@@ -257,15 +284,15 @@ func (b *notificationBatch) sendOne(name, hash string) (string, string) {
 			}
 		}
 	}
-	state, due := b.deliveryDue(store, target, hash)
-	kind, next := b.choose(prev, due)
+	state, due, sent := b.deliveryDue(store, target, hash)
+	kind, next, content := b.plan(prev, due, state == dedup.TargetChanged, sent)
 	// Do not repeatedly announce releases or summaries when delivery
 	// history is unreadable. A due maintenance alert still takes priority.
 	if readErr != nil && kind != "alert" {
 		return fail("state_error", "state_error", readErr)
 	}
 	if kind == "silent" || kind == "unknown" || kind == "deduplicated" {
-		if persist && next != prev {
+		if persist && !reflect.DeepEqual(next, prev) {
 			if err := next.save(name); err != nil {
 				return fail(kind, "state_error", err)
 			}
@@ -288,7 +315,7 @@ func (b *notificationBatch) sendOne(name, hash string) (string, string) {
 		return fail(kind, "config_error", err)
 	}
 	show := readErr == nil && in.Patch.UpdateAvailable && (b.flags.NoDedupe || prev.Version != in.Patch.LatestVersion)
-	if err := sender.Send(context.Background(), b.message(kind, show)); err != nil {
+	if err := sender.Send(context.Background(), b.message(content, kind, show)); err != nil {
 		return fail(kind, "send_failed", err)
 	}
 	if kind != "update" && (persist || in.Test) {
@@ -299,7 +326,7 @@ func (b *notificationBatch) sendOne(name, hash string) (string, string) {
 	if readErr != nil {
 		return fail(kind, "sent_state_error", readErr)
 	}
-	if persist && next != prev {
+	if persist && !reflect.DeepEqual(next, prev) {
 		if err := next.save(name); err != nil {
 			return fail(kind, "sent_state_error", err)
 		}

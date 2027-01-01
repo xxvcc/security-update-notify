@@ -64,6 +64,51 @@ type installPlan struct {
 	originalConfig  []byte
 	upgrade         bool
 	originalTargets notificationTargets
+	originalTiered  bool
+	securityUpdates PolicyState
+	automaticReboot PolicyState
+}
+
+// PolicyState keeps an unverified setting distinct from an explicit "off".
+type PolicyState uint8
+
+const (
+	PolicyUnknown PolicyState = iota
+	PolicyEnabled
+	PolicyDisabled
+)
+
+// SettingsSummary contains only non-secret fields from the committed plan.
+type SettingsSummary struct {
+	CheckTime, Channels, ReminderMode, IntervalDays string
+	Recovery                                        bool
+	SecurityUpdates, AutomaticReboot                PolicyState
+	TimerEnabled, TimerActive                       PolicyState
+}
+
+func (i *Installer) settingsSummary(ctx context.Context, p installPlan, options Options) SettingsSummary {
+	s := SettingsSummary{
+		CheckTime: p.checkTime, Channels: p.values["NOTIFY_CHANNELS"],
+		ReminderMode: p.values["DEDUP_MODE"], IntervalDays: p.values["DEDUP_INTERVAL_DAYS"],
+		Recovery:        p.values["NOTIFY_RECOVERY"] == "1",
+		SecurityUpdates: p.securityUpdates, AutomaticReboot: p.automaticReboot,
+	}
+	if !options.ConfigureOnly {
+		// A successful enable --now alone does not establish that the timer
+		// is still running. This post-commit query is advisory and bounded.
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if timer, err := i.snapshotTimer(ctx); err == nil {
+			s.TimerEnabled, s.TimerActive = PolicyDisabled, PolicyDisabled
+			if timer.enablement == "enabled" || timer.enablement == "enabled-runtime" {
+				s.TimerEnabled = PolicyEnabled
+			}
+			if timer.active {
+				s.TimerActive = PolicyEnabled
+			}
+		}
+	}
+	return s
 }
 
 type notificationTargets struct {
@@ -115,6 +160,11 @@ func (i *Installer) prepare(ctx context.Context, options Options) (installPlan, 
 			return installPlan{}, invalid("unsupported config key: %s", key)
 		}
 		values[key] = value
+	}
+	// Preserve the historical opt-in on upgrade, including files without a
+	// recovery key. Only a fresh tiered installation opts in by default.
+	if _, explicit := options.Config["NOTIFY_RECOVERY"]; !exists && !explicit && values["DEDUP_MODE"] == "tiered" {
+		values["NOTIFY_RECOVERY"] = "1"
 	}
 	if options.Backend != "" {
 		values["BACKEND"] = options.Backend
@@ -202,6 +252,7 @@ func (i *Installer) prepare(ctx context.Context, options Options) (installPlan, 
 		values: values, checkTime: checkTime, osRelease: osRelease,
 		backend: backend, supportTier: tier, profile: profile, existingConfig: exists, upgrade: upgrade,
 		originalConfig: originalConfig, originalTargets: originalTargets,
+		originalTiered: existing["DEDUP_MODE"] == "tiered",
 	}, nil
 }
 
@@ -499,6 +550,12 @@ func (i *Installer) readExistingConfig() ([]byte, bool, error) {
 		return nil, false, failure("read existing config", errors.New("config exceeds 4 MiB"))
 	}
 	return data, true, nil
+}
+
+// ReadExistingCheckTime returns the installed local time, or an empty string
+// when the timer has no recognized daily schedule. Used inside BeforePrepare.
+func (i *Installer) ReadExistingCheckTime() (string, error) {
+	return i.readExistingCheckTime()
 }
 
 func (i *Installer) readExistingCheckTime() (string, error) {

@@ -8,16 +8,31 @@ This guide covers reminder policy, patch-maintenance checks, managed files, APT/
 
 | Mode | Behavior |
 | --- | --- |
-| `tiered` | Default on fresh installs. Daily for broken updates, blocked packages and end of support. Every three days for routine restarts and pending updates. |
+| `tiered` | Default on fresh installs. Track each category and recipient separately. Combine due items under the highest severity. |
 | `once` | Send once for the same alert until the state changes (was `always`, still accepted). |
 | `daily` | Send the same alert at most once per day. |
 | `interval` | Send the same alert every N days. Default: `3`. |
+
+### Smart reminders by severity
+
+| Severity | Examples | Repeat schedule |
+| --- | --- | --- |
+| Info | SUN release | Once per version |
+| Normal | Restart requests, pending security patches at the configured threshold | On detection and every three local calendar days |
+| Important | Blocked updates, failed checks, end of support, overdue restarts | On detection and daily |
+| Critical | Confirmed stopped updates, repeated failures with important or critical patches pending, confirmed package damage | On confirmation, recheck at 30 minutes and two hours, then every four hours |
+
+A routine reboot request on day 0 triggers reminders on days 0, 3 and 6. If still pending on day 7, it becomes important and triggers daily reminders starting that day. Set `RESTART_ALERT_DAYS=0` to disable promotion. SUN leaves restarts to the operator.
+
+Explicit package damage or broken dependencies first trigger an important notice and a confirmation check after 30 minutes. A query timeout, a network failure or repeated reads of the same failed attempt alone cannot trigger critical reminders. Timing starts when a check detects the problem. A fault that begins between checks may go undetected until the next one. Only outstanding issues due for a reminder are repeated. Missed slots do not produce a burst of messages.
+
+The daily check time stays unchanged. When `recheck.at` contains a deadline, systemd starts a temporary helper that invokes the regular service under the same lock when due. Stopping the SUN daily timer pauses rechecks. Starting it again honors the saved deadline. Rechecks end after resolution or switching out of tiered mode. Inspect `systemctl status security-update-notify-recheck.path` and `journalctl -u security-update-notify-recheck.service` for diagnostics.
 
 Upgrades preserve existing reminder settings. Each recipient gets one announcement per SUN release. Explicit `--no-dedupe` allows resending. Tiered mode uses concise messages. Scheduled checks resolve a public IP only when a channel needs delivery. Set `INCLUDE_PUBLIC_IP=0` to disable this lookup.
 
 If reminder history becomes unreadable, SUN reports a state error and pauses summaries and release announcements for that channel. Due maintenance alerts still go out. Inspect `reminders.<channel>.json` and the directory permissions.
 
-Enable `NOTIFY_RECOVERY=1` to send a single confirmed recovery to each recipient that received the incident. Set `SUMMARY_DAYS=30` to send a report on the first confirmed healthy check and at least 30 days apart thereafter. Both settings default to 0 (off). A recovery takes precedence when both are due. Installer flags are `--notify-recovery BOOL` and `--summary-days N`.
+Enable `NOTIFY_RECOVERY=1` to send a single confirmed recovery to each recipient that received the incident. Set `SUMMARY_DAYS=30` to send a report on the first confirmed healthy check and at least 30 days apart thereafter. Fresh tiered installs enable recovery notices for important or critical issues and indicate when other issues remain. All other modes default to recovery off. Summaries default to off. A recovery takes precedence when both are due. Installer flags are `--notify-recovery BOOL` and `--summary-days N`.
 
 ## Local status and previews
 
@@ -25,7 +40,7 @@ Enable `NOTIFY_RECOVERY=1` to send a single confirmed recovery to each recipient
 
 When `needrestart` reports a kernel change on APT, `risks` includes `kernel`. Without an explicit reboot marker, `reboot_required` is `null`. Only reported services set `service_restart` to true. A failure to read or save patch state marks the check incomplete even if the notification succeeds.
 
-`status.json` records run timestamps, failure counts and reasons, pending updates, restart needs and per-channel delivery results. `reminders.<channel>.json` stores a target fingerprint, incident flag, release and summary time. These files in `/var/lib/security-update-notify` contain no notification body or token. `run --dry-run` preserves the first `HASH` line and describes the observation and expected decisions. It skips release lookups, delivery and state writes. Use `test --channel telegram` or `test --channel feishu` to test a single channel.
+`status.json` records run timestamps, failure counts and reasons, pending updates, restart needs and per-channel delivery results. `incidents.json` stores the categories, severity and timestamps of open issues. `reminders.<channel>.json` stores a target fingerprint, incident flag, release and summary time. These files in `/var/lib/security-update-notify` contain no notification body or token. `run --dry-run` preserves the first `HASH` line and describes the observation and expected decisions. It skips release lookups, delivery and state writes. Use `test --channel telegram` or `test --channel feishu` to test a single channel.
 
 With dual delivery, each channel has independent state. If Telegram succeeds and Feishu fails, the next run retries only Feishu instead of repeating Telegram.
 
@@ -70,6 +85,9 @@ Run `security-update-notify doctor` anytime to inspect all seven checks, pending
 /etc/systemd/system/security-update-notify.service
 /etc/systemd/system/security-update-notify.service.d/credentials.conf  # encrypted Feishu credential
 /etc/systemd/system/security-update-notify.timer
+/etc/systemd/system/security-update-notify-recheck.path
+/etc/systemd/system/security-update-notify-recheck.service
+/etc/systemd/system/security-update-notify.timer.wants/security-update-notify-recheck.path
 /etc/systemd/system/timers.target.wants/security-update-notify.timer   # persistent systemd enablement link
 /run/systemd/system/timers.target.wants/security-update-notify.timer   # only while upgrading old runtime enablement
 /var/lib/systemd/timers/stamp-security-update-notify.timer             # systemd Persistent timer state
