@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -182,12 +183,8 @@ func positiveCLIInteger(value string) bool {
 	if value == "" || value[0] < '1' || value[0] > '9' {
 		return false
 	}
-	for index := 1; index < len(value); index++ {
-		if value[index] < '0' || value[index] > '9' {
-			return false
-		}
-	}
-	return true
+	_, err := strconv.ParseUint(value, 10, 31)
+	return err == nil
 }
 
 func invalidCLI(err error) error { return &installer.ExitError{Code: 2, Err: err} }

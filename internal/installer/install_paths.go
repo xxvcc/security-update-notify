@@ -169,7 +169,7 @@ func (i *Installer) installFiles(ctx context.Context, plan installPlan, options 
 		return "", err
 	}
 	if options.ConfigureOnly {
-		return i.writeSettings(ctx, plan, secret, options.CheckTime != "", b)
+		return i.writeSettings(ctx, plan, options, secret, b)
 	}
 	payload := options.Payload.withEmbeddedDefaults()
 	for directory, mode := range map[string]fs.FileMode{
@@ -218,6 +218,9 @@ func (i *Installer) installFiles(ctx context.Context, plan installPlan, options 
 	if err := i.fs.WriteFileAtomic(ServicePath, payload.Service, 0o644); err != nil {
 		return "", failure("install service unit", err)
 	}
+	if err := i.installRecheckUnits(b); err != nil {
+		return "", failure("install urgent recheck units", err)
+	}
 	if err := installContextError(ctx); err != nil {
 		return "", err
 	}
@@ -227,34 +230,41 @@ func (i *Installer) installFiles(ctx context.Context, plan installPlan, options 
 	if err := installContextError(ctx); err != nil {
 		return "", err
 	}
-	return i.writeSettings(ctx, plan, secret, true, b)
+	return i.writeSettings(ctx, plan, options, secret, b)
 }
 
-func (i *Installer) writeSettings(ctx context.Context, plan installPlan, secret []byte, writeTimer bool, b *backup) (string, error) {
-	storage, err := i.installFeishuCredential(ctx, plan.values["NOTIFY_CHANNELS"], secret)
-	if err != nil {
-		return "", err
+func (o Options) scheduleOrRemindersOnly() bool {
+	if !o.ConfigureOnly || o.Preflight != nil || len(o.FeishuSecret) != 0 || o.Backend != "" {
+		return false
 	}
-	configData, err := renderConfig(plan.values)
-	if err != nil {
-		return "", failure("render config", err)
+	for key := range o.Config {
+		switch key {
+		case "DEDUP_MODE", "DEDUP_INTERVAL_DAYS", "NOTIFY_RECOVERY", "SUMMARY_DAYS":
+		default:
+			return false
+		}
 	}
-	if err := installContextError(ctx); err != nil {
-		return "", err
+	return o.CheckTime != "" || len(o.Config) > 0
+}
+
+func (i *Installer) writeSettings(ctx context.Context, plan installPlan, options Options, secret []byte, b *backup) (string, error) {
+	var storage string
+	limited := options.scheduleOrRemindersOnly()
+	if !limited {
+		var err error
+		storage, err = i.installFeishuCredential(ctx, plan.values["NOTIFY_CHANNELS"], secret)
+		if err != nil {
+			return "", err
+		}
 	}
-	if err := plan.checkExistingConfig(i.readExistingConfig()); err != nil {
-		return "", err
+	// A time-only edit leaves the original config (including comments and
+	// legacy formatting) and its preserveCurrent recovery flag untouched.
+	if !limited || len(options.Config) > 0 {
+		if err := i.writeNotificationConfig(ctx, plan, b); err != nil {
+			return "", err
+		}
 	}
-	snapshot := b.snapshots[ConfigPath]
-	snapshot.preserveCurrent = false
-	b.snapshots[ConfigPath] = snapshot
-	if err := b.transaction.syncBackup(b); err != nil {
-		return "", err
-	}
-	if err := i.fs.WriteFileAtomic(ConfigPath, configData, 0o600); err != nil {
-		return "", failure("install config", err)
-	}
-	if !writeTimer {
+	if options.ConfigureOnly && options.CheckTime == "" {
 		return storage, nil
 	}
 	timerData := []byte(renderTimer(plan.checkTime))
@@ -265,6 +275,29 @@ func (i *Installer) writeSettings(ctx context.Context, plan installPlan, secret 
 		return "", failure("install timer unit", err)
 	}
 	return storage, nil
+}
+
+func (i *Installer) writeNotificationConfig(ctx context.Context, plan installPlan, b *backup) error {
+	configData, err := renderConfig(plan.values)
+	if err != nil {
+		return failure("render config", err)
+	}
+	if err := installContextError(ctx); err != nil {
+		return err
+	}
+	if err := plan.checkExistingConfig(i.readExistingConfig()); err != nil {
+		return err
+	}
+	snapshot := b.snapshots[ConfigPath]
+	snapshot.preserveCurrent = false
+	b.snapshots[ConfigPath] = snapshot
+	if err := b.transaction.syncBackup(b); err != nil {
+		return err
+	}
+	if err := i.fs.WriteFileAtomic(ConfigPath, configData, 0o600); err != nil {
+		return failure("install config", err)
+	}
+	return nil
 }
 
 func (i *Installer) installLogrotatePolicy(payload []byte) error {

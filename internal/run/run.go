@@ -35,14 +35,18 @@ type Input struct {
 	Patch   watchdog.Patch
 	EOL     watchdog.EOL
 
-	Compact       bool
-	Notice        string // optional confirmed recovery or periodic summary
-	Test          bool   // an explicit test is never a production all-clear
-	HealthEnabled bool
-	EOLEnabled    bool
-	SendOK        bool // --test-ok 或 NOTIFY_OK=1
-	NoDedupe      bool
-	RecoveryKnown bool // every enabled probe can establish a real recovery
+	Compact                           bool
+	NextRecheck                       bool
+	Severity                          string
+	SinceUnix, ObservedUnix, NextUnix int64
+	Recovered                         bool
+	Notice                            string // optional confirmed recovery or periodic summary
+	Test                              bool   // an explicit test is never a production all-clear
+	HealthEnabled                     bool
+	EOLEnabled                        bool
+	SendOK                            bool // --test-ok 或 NOTIFY_OK=1
+	NoDedupe                          bool
+	RecoveryKnown                     bool // every enabled probe can establish a real recovery
 }
 
 // Output 是决策结果。
@@ -73,7 +77,7 @@ func Assemble(in Input) Output {
 		EolAttention:     in.EOL.Attention,
 		EolSig:           in.EOL.Sig,
 	}
-	attention := in.Restart.RebootRequired || in.Restart.RestartAttention || fields.HealthAttention || in.EOL.Attention
+	attention := in.Restart.RebootRequired || in.Restart.KernelAttention || in.Restart.RestartAttention || fields.HealthAttention || in.EOL.Attention
 
 	out := Output{Fields: fields, Attention: attention, RecoveryKnown: in.RecoveryKnown, Lang: in.NotifyLang}
 	if !attention && ((!in.SendOK && in.Notice == "") || (!in.Test && !in.RecoveryKnown)) {
@@ -81,6 +85,7 @@ func Assemble(in Input) Output {
 	}
 	out.Send = true
 	message := notify.Message{
+		NextRecheck: in.NextRecheck, Severity: in.Severity, SinceUnix: in.SinceUnix, ObservedUnix: in.ObservedUnix, NextUnix: in.NextUnix, Recovered: in.Recovered,
 		Compact: in.Compact, Notice: in.Notice, Urgent: in.Patch.Urgent || in.Health.Attention || in.EOL.Attention,
 		Alert:            attention,
 		Test:             in.Test,

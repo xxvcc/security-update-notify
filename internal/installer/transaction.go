@@ -16,6 +16,7 @@ import (
 	"github.com/xxvcc/security-update-notify/internal/filetrust"
 	"github.com/xxvcc/security-update-notify/internal/installer/policybackup"
 	"github.com/xxvcc/security-update-notify/internal/osrel"
+	"github.com/xxvcc/security-update-notify/internal/recheck"
 )
 
 const (
@@ -869,6 +870,12 @@ func validTransactionBackupName(name string) bool {
 func validAdditionalPath(scope, name string) bool {
 	if name == "" || path.Clean(name) != name || !path.IsAbs(name) {
 		return false
+	}
+	switch name {
+	case recheck.StatePath:
+		return true
+	case recheck.PathFile, recheck.ServiceFile, recheck.WantsLink:
+		return !configurationScope(scope)
 	}
 	for _, channel := range []string{"telegram", "feishu"} {
 		if slices.Contains(deliveryStatePaths(channel), name) {

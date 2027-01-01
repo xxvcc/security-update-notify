@@ -64,7 +64,7 @@ esac
 		t.Fatalf("pending=%+v blocked=%v", pending, blocked)
 	}
 	for _, code := range []string{
-		"apt-simulation-failed", "apt-config-unreadable", "dpkg-audit", "apt-check",
+		"apt-simulation-failed", "apt-config-unreadable", "dpkg-audit", "apt-broken",
 		"apt-repository-signature", "apt-metadata-missing",
 	} {
 		if !hasIssueCode(issues, code) {
@@ -1011,7 +1011,7 @@ func TestTrackedAgeReadOnlyDoesNotWriteOrRemove(t *testing.T) {
 	dir := t.TempDir()
 	store := statefile.Store{Dir: dir}
 	now := int64(1_722_000_000)
-	if age, err := trackedAgeDays(store, "pending-security.first_seen", statefile.ObservationPresent, now, false); err != nil || age != 0 {
+	if age, _, err := trackedAgeDays(store, "pending-security.first_seen", statefile.ObservationPresent, now, false); err != nil || age != 0 {
 		t.Fatalf("missing read-only state age=%d err=%v", age, err)
 	}
 	path := filepath.Join(dir, "pending-security.first_seen")
@@ -1021,7 +1021,7 @@ func TestTrackedAgeReadOnlyDoesNotWriteOrRemove(t *testing.T) {
 	if err := store.WriteInt("pending-security.first_seen", now-4*86400); err != nil {
 		t.Fatal(err)
 	}
-	if age, err := trackedAgeDays(store, "pending-security.first_seen", statefile.ObservationAbsent, now, false); err != nil || age != 0 {
+	if age, _, err := trackedAgeDays(store, "pending-security.first_seen", statefile.ObservationAbsent, now, false); err != nil || age != 0 {
 		t.Fatalf("inactive read-only state age=%d err=%v", age, err)
 	}
 	if _, err := os.Stat(path); err != nil {

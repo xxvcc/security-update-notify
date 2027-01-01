@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-
+	"strings"
 	"time"
 
 	"github.com/xxvcc/security-update-notify/internal/dnfconfig"
@@ -104,7 +104,7 @@ func (i *Installer) verifyBackendCommands(ctx context.Context, plan installPlan)
 	})
 }
 
-func (i *Installer) verifyBackendPolicyFile(ctx context.Context, plan installPlan) error {
+func (i *Installer) verifyBackendPolicyFile(ctx context.Context, plan *installPlan) error {
 	if plan.profile.AutomaticConfig == "" {
 		return failure("verify backend readiness", errors.New("automatic-update configuration path is unavailable"))
 	}
@@ -126,9 +126,11 @@ func (i *Installer) verifyBackendPolicyFile(ctx context.Context, plan installPla
 		if commandResultIncomplete(result) || result.Err != nil || result.Code != 0 {
 			return failure("verify effective APT configuration", commandResultError(result))
 		}
-		if !watchdog.APTPeriodicEnabled(string(result.Stdout)) {
+		dump := string(result.Stdout)
+		if !watchdog.APTPeriodicEnabled(dump) {
 			return failure("verify effective APT configuration", errors.New("APT::Periodic::Enable is disabled or invalid; inspect administrator overrides in apt.conf and apt.conf.d"))
 		}
+		plan.securityUpdates, plan.automaticReboot = aptPolicySummary(dump)
 	}
 	if plan.backend == "dnf" {
 		values, err := parseStrictINI(data)
@@ -144,6 +146,38 @@ func (i *Installer) verifyBackendPolicyFile(ctx context.Context, plan installPla
 				return failure("verify automatic-update configuration", fmt.Errorf("%s must equal %s", key, want))
 			}
 		}
+		plan.securityUpdates, plan.automaticReboot = PolicyEnabled, PolicyDisabled
 	}
 	return nil
+}
+
+// Reuse the effective dump checked above. The managed snippets alone do not
+// establish either setting when a later administrator override is present.
+func aptPolicySummary(dump string) (PolicyState, PolicyState) {
+	updates, reboot := PolicyEnabled, PolicyUnknown
+	// Timer enablement is verified separately. Only report the policy here.
+	for _, issue := range watchdog.CheckAPTPolicy(dump, true) {
+		if issue.Code != "apt-auto-reboot-enabled" {
+			updates = PolicyUnknown
+		}
+	}
+	for _, line := range strings.Split(dump, "\n") {
+		name, value, found := strings.Cut(strings.TrimSpace(line), " ")
+		if !found {
+			continue
+		}
+		if strings.EqualFold(name, "APT::Periodic::Unattended-Upgrade") && strings.TrimSpace(value) == `"0";` {
+			updates = PolicyDisabled
+		}
+		if !strings.EqualFold(name, "Unattended-Upgrade::Automatic-Reboot") {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case `"false";`, `"0";`, `"no";`, `"off";`:
+			reboot = PolicyDisabled
+		case `"true";`, `"1";`, `"yes";`, `"on";`:
+			reboot = PolicyEnabled
+		}
+	}
+	return updates, reboot
 }

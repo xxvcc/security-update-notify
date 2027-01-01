@@ -207,7 +207,8 @@ The installer first asks for a UI language (Chinese or English, default Chinese)
 - Telegram Bot Token / Chat ID; and/or
 - Feishu App ID / hidden App Secret, followed by a recipient choice from the automatic scan;
 - daily check time, default `09:00`;
-- reminder policy, defaulting to `tiered` on new installations;
+- How often to repeat alerts. Choose once, daily, every N days or smart reminders by severity. On fresh installs, Enter selects option 4 (`tiered`). Once mode requires confirmation because it also suppresses repeats of persistent critical faults.
+- Whether to report resolved important or critical alerts. Fresh tiered installs default to yes. Enter `n` to opt out.
 - whether to send a Feishu verification message before committing the first Feishu setup or a change to the app, App Secret, or recipient. The default is yes. Enter `n` to skip it. In other cases, you can choose to test all configured platforms after installation.
 
 To skip the interactive language prompt, pass `--lang zh` or `--lang en`.
@@ -344,6 +345,8 @@ curl -fsSL https://dl.ll.cd/security-update-notify/sun.sh | sudo /bin/bash -p -s
 ```
 
 Once SUN is installed you can also run `sudo security-update-notify upgrade` directly. Both the bootstrap and built-in upgrade first read `https://dl.ll.cd/security-update-notify/latest.json` and download the signed assets from that mirror; they fall back to GitHub when the mirror index or complete asset-set transfer is unavailable. The downloaded package still must pass `.sha256` and GPG verification against the embedded pinned fingerprint (fail-closed by default; a missing signature is rejected). The mirror improves transport availability but is not a trust root.
+
+Upgrading to 3.6.0 preserves the reminder mode and recovery preference. In `sudo sun` choose `4 → 2` for policy, `4 → 3` for daily check time, `4 → 4` for recovery, or `4 → 1` for platforms and recipients. Policy changes preserve the existing credentials and daily timer. See [recheck and recovery rules](operations.en.md#duplicate-alert-modes).
 
 If SUN is already installed, the installer reads `/etc/security-update-notify/telegram.env` and the existing timer time and keeps every setting that was not explicitly overridden. Run `sudo security-update-notify configure notifications` to change receiving platforms, Telegram credentials, the Feishu app, App Secret, or recipient transactionally. Removing a platform deletes its stored credentials; adding or editing one revalidates only that platform. Ordinary failures before commit trigger rollback within the recovery boundaries described below. Legacy configs without `NOTIFY_CHANNELS` keep using `telegram`. Upgrades preserve the existing reminder policy and use `daily` if the old configuration omits `DEDUP_MODE`.
 

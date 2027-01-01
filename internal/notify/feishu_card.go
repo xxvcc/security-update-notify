@@ -185,15 +185,38 @@ func RenderFeishuUpgradeCard(m UpgradeMessage) []byte {
 }
 
 func checkCardPresentation(m Message, en bool) (string, string) {
+	title, color := checkTitle(m, en)
+	if !m.Compact || m.Test || m.Notice == "recovery" {
+		return title, color
+	}
+	switch m.Severity {
+	case "info":
+		return pick(en, "【信息】", "[Info] ") + title, "blue"
+	case "normal":
+		return pick(en, "【普通】", "[Normal] ") + title, "yellow"
+	case "important":
+		return pick(en, "【重要】", "[Important] ") + title, "orange"
+	case "critical":
+		return pick(en, "【紧急】", "[Critical] ") + title, "red"
+	}
+	return title, color
+}
+
+func checkTitle(m Message, en bool) (string, string) {
 	switch {
 	case m.Test:
 		return pick(en, "测试通知，请勿据此重启", "TEST · Do not reboot based on this message"), "blue"
+	case m.Compact && m.Notice == "recovery" && m.Recovered:
+		return pick(en, "先前的重大告警已解除，仍有其他事项", "Previous high-priority alert resolved · Other issues remain"), "yellow"
 	case m.Notice == "recovery":
 		return pick(en, "✅ 先前告警已恢复", "✅ Previous alert resolved"), "green"
 	case m.Notice == "summary":
 		return pick(en, "安全更新定期摘要", "Scheduled security update summary"), "green"
 	case !m.Alert:
 		return pick(en, "安全更新检查正常", "Security update check OK"), "green"
+	case m.Compact && m.Severity == "critical" && m.EolAttention && (m.HealthAttention || m.PatchAttention):
+		// Support ending is important. A different issue triggered the urgent check.
+		return pick(en, "多项安全更新问题", "Multiple security update issues"), "red"
 	case m.EolAttention:
 		return pick(en, "发行版安全支持已结束", "Distribution security support ended"), "red"
 	case m.HealthAttention:

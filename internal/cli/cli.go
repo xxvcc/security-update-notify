@@ -17,6 +17,7 @@ import (
 	"github.com/xxvcc/security-update-notify/internal/config"
 	"github.com/xxvcc/security-update-notify/internal/dist"
 	"github.com/xxvcc/security-update-notify/internal/i18n"
+	"github.com/xxvcc/security-update-notify/internal/recheck"
 	"github.com/xxvcc/security-update-notify/internal/run"
 	"github.com/xxvcc/security-update-notify/internal/runtimeenv"
 	"github.com/xxvcc/security-update-notify/internal/textsafe"
@@ -55,6 +56,15 @@ func mainWithSystemd(ver string, args []string, systemdQuery run.SystemdQuery) i
 func mainWithSystemdAndReader(ver string, args []string, systemdQuery run.SystemdQuery, reader *bufio.Reader) int {
 	if len(args) > 0 {
 		switch args[0] {
+		case "__recheck":
+			if len(args) != 1 {
+				return 2
+			}
+			if err := recheck.Wait(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			return 0
 		case "install":
 			return installModeWithReader(ver, args[1:], reader)
 		case "configure":

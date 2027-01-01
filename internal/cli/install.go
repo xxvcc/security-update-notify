@@ -23,6 +23,7 @@ type installerAPI interface {
 	Install(context.Context, installer.Options) (installer.Result, error)
 	ReadTelegramTokenFile(string) (string, error)
 	ReadFeishuSecretFile(string) ([]byte, error)
+	ReadExistingCheckTime() (string, error)
 }
 
 type telegramPreflight interface {
@@ -48,6 +49,7 @@ type installConsole struct {
 type installCommand struct {
 	console        installConsole
 	runtimeVersion string
+	setting        notificationSetting
 	newInstaller   func() (installerAPI, error)
 	readRuntime    func() ([]byte, error)
 	loadConfig     func(string) (*config.Config, error)
@@ -198,6 +200,9 @@ func (c *installCommand) run(rawArgs []string, configure bool) int {
 	}
 	c.reportPostInstallTest(parsed.lang, result.PostInstallTest)
 	c.reportPostInstallDoctor(parsed.lang, result.PostInstallDoctor)
+	if !configure {
+		c.printInstallSummary(parsed.lang, result)
+	}
 	return 0
 }
 
@@ -247,7 +252,14 @@ func (c *installCommand) prepareInstall(api installerAPI, parsed *installArgumen
 		effective[key] = value
 	}
 	changedBeforeWizard := len(parsed.config) > 0 || parsed.checkTime != "" || len(parsed.feishuSecret) > 0
-	if options.ConfigureOnly && !parsed.nonInteractive {
+	if options.ConfigureOnly && c.setting != "" {
+		if err := c.editNotificationSetting(api, parsed, original); err != nil {
+			return err
+		}
+		// A local preference edit must not start a recipient wizard, change
+		// unrelated defaults, validate remote accounts or send a test.
+		parsed.skipPostInstallCheck = true
+	} else if options.ConfigureOnly && !parsed.nonInteractive {
 		changed, wizardErr := c.configureWizard(parsed, effective)
 		if wizardErr != nil {
 			return invalidCLI(wizardErr)
@@ -259,12 +271,15 @@ func (c *installCommand) prepareInstall(api installerAPI, parsed *installArgumen
 			effective[key] = value
 		}
 	}
-	if err := c.completeRequiredInputs(parsed, effective, original, existing); err != nil {
-		return err
-	}
-	changes := compareNotifications(original, effective, len(parsed.feishuSecret) > 0)
-	if err := c.completeInstallPreferences(parsed, effective, existing, changes); err != nil {
-		return err
+	if c.setting == "" {
+		if err := c.completeRequiredInputs(parsed, effective, original, existing); err != nil {
+			return err
+		}
+		changes := compareNotifications(original, effective, len(parsed.feishuSecret) > 0)
+		if err := c.completeInstallPreferences(parsed, effective, existing, changes); err != nil {
+			return err
+		}
+		options.Preflight = c.makePreflight(parsed, changes)
 	}
 
 	runtime, err := c.readRuntime()
@@ -276,7 +291,6 @@ func (c *installCommand) prepareInstall(api installerAPI, parsed *installArgumen
 	options.AllowBestEffort = parsed.allowBestEffort
 	options.Payload.Runtime = runtime
 	options.FeishuSecret = parsed.feishuSecret
-	options.Preflight = c.makePreflight(parsed, changes)
 	options.ConfirmDependencies = c.confirmDependencies(parsed)
 	options.SendTest = parsed.sendTest
 	options.SkipPostInstallCheck = parsed.skipPostInstallCheck

@@ -153,7 +153,7 @@ func TestMenuDispatchesFixedArguments(t *testing.T) {
 		{name: "preview", input: "1\n0\n", want: []string{"run", "--dry-run", "--lang", "en"}},
 		{name: "immediate check", input: "2\ny\n0\n", want: []string{"run", "--wait-lock", "60", "--lang", "en"}},
 		{name: "doctor", input: "3\n0\n", want: []string{"doctor", "--wait-lock", "60", "--lang", "en"}},
-		{name: "configure", input: "4\n", want: []string{"configure", "notifications", "--lang", "en"}},
+		{name: "configure", input: "4\n1\n", want: []string{"configure", "notifications", "--lang", "en"}},
 		{name: "normal notification", input: "5\n1\nyes\n0\n", want: []string{"test", "--send-test", "--no-dedupe", "--lang", "en"}},
 		{name: "reboot notification", input: "5\n2\ny\n0\n", want: []string{"test", "--simulate-reboot", "--no-dedupe", "--lang", "en"}},
 		{name: "Telegram only", input: "5\n3\ny\n0\n", want: []string{"test", "--channel", "telegram", "--lang", "en"}},

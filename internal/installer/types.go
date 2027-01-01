@@ -244,6 +244,7 @@ type Options struct {
 }
 
 type Result struct {
+	Summary           SettingsSummary
 	Upgrade           bool
 	Backend           string
 	SupportTier       string

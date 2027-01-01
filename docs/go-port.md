@@ -1,8 +1,8 @@
 # security-update-notify 3.x 全 Go 架构 / 3.x all-Go architecture
 
-本文记录 3.0.0 完成迁移后、持续加固到 3.5.0 的设计、Linux 兼容、恢复与发布约束。它描述当前实现，不是待办清单。
+本文记录 3.0.0 完成迁移后、持续加固到 3.6.0 的设计、Linux 兼容、恢复与发布约束。它描述当前实现，不是待办清单。
 
-This document records the design after the completed 3.0.0 migration and its hardening through 3.5.0,
+This document records the design after the completed 3.0.0 migration and its hardening through 3.6.0,
 including Linux compatibility, recovery, security, and release constraints. It describes the current implementation.
 
 ## 结论 / Bottom line
@@ -95,6 +95,7 @@ internal/installer/          安装计划、锁、备份、提交、回滚 / tra
 internal/uninstaller/        systemd、文件、凭据及可选配置清理 / transactional cleanup
 internal/run/                检查、诊断、通知、自升级 / checks, diagnostics, delivery, upgrade
 internal/backend/            apt/DNF4/DNF5 状态采集与解析 / apt, DNF4, and DNF5 collection
+internal/recheck/            紧急复查截止时间与 systemd 等待进程 / urgent deadlines and systemd waiter
 internal/osrel/              发行版 profile、支持分级与 DNF 代际 / distro profiles and support tiers
 internal/aptconfig/          APT 基线、缺失标记与 proof / APT baseline metadata
 internal/dnfconfig/          DNF4/DNF5 基线、缺失标记与 proof / DNF baseline metadata

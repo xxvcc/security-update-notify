@@ -180,6 +180,18 @@ func TestCollectPending(t *testing.T) {
 	}
 }
 
+func TestDNFSeverityOnlyUsesAdvisorySeverity(t *testing.T) {
+	out := strings.Join([]string{
+		"RHSA-2026:1 Low/Sec. critical-tools-1-1.x86_64",
+		"important-advisory Moderate/Sec. libssl-2-1.x86_64",
+		"DNF5 notice critical/Sec. kernel-1-1.x86_64",
+		"RHSA-2026:4 Important/Sec. bash-1-1.x86_64",
+	}, "\n")
+	if got := CollectPending("dnf", out); got.Count != 4 || got.Crit != 2 {
+		t.Fatalf("got %d pending, %d high priority", got.Count, got.Crit)
+	}
+}
+
 func TestCollectAPTPendingUsesCandidateSourceNotPackageName(t *testing.T) {
 	out := strings.Join([]string{
 		"Inst openssl [3.0.2] (3.0.3 Debian:12/stable-security [amd64])",

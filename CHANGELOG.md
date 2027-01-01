@@ -1,5 +1,14 @@
 # 变更记录
 
+## 3.6.0
+
+- 分级提醒按问题和接收方分别计时。普通重启需求每三天提醒，超期后每天提醒。已确认的紧急故障会临时加密复查，恢复后自动结束。日常检查时间不变。
+  Tiered reminders track each issue and destination separately. Routine restarts repeat every three days and overdue restarts daily. Confirmed critical faults trigger temporary rechecks until resolved. The daily schedule is unchanged.
+- 新安装可直接选择提醒策略，分级模式默认开启重要和紧急问题的恢复通知。升级保留原有配置，使用 `sun` 菜单第 4 项可单独调整。
+  New installations offer a choice of reminder policies. Fresh tiered setups enable recovery notices for important and critical incidents. Upgrades preserve existing settings. Use option 4 in `sun` to change them.
+- 升级前请备份配置、凭据和 `/var/lib/security-update-notify`。3.6.0 分级投递记录增加了旧版无法识别的字段。手工回退到 3.5.0 时，请恢复配套状态和旧版 systemd 单元，并移除复查单元与依赖链接。
+  Back up the configuration, credentials and `/var/lib/security-update-notify` before upgrading. Version 3.5.0 cannot read the extended tiered delivery records. A manual downgrade requires restoring the matching state and previous systemd units and removing the recheck units and dependency link.
+
 ## 3.5.0
 
 ### 升级须知 / Upgrade notes

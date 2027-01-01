@@ -188,20 +188,11 @@ func (c *installCommand) completeInstallPreferences(parsed *installArguments, ef
 		} else if parsed.nonInteractive {
 			mode = "tiered"
 		} else {
-			choice, err := c.promptDedupMode(parsed.lang)
+			choice, err := c.promptDedupMode(parsed.lang, "")
 			if err != nil {
 				return invalidCLI(err)
 			}
-			switch choice {
-			case "1":
-				mode = "once"
-			case "", "4":
-				mode = "tiered"
-			case "2":
-				mode = "daily"
-			case "3":
-				mode = "interval"
-			}
+			mode = choice
 		}
 		parsed.config["DEDUP_MODE"], effective["DEDUP_MODE"] = mode, mode
 	}
@@ -223,6 +214,17 @@ func (c *installCommand) completeInstallPreferences(parsed *installArguments, ef
 			days = value
 		}
 		parsed.config["DEDUP_INTERVAL_DAYS"], effective["DEDUP_INTERVAL_DAYS"] = days, days
+	}
+	if _, explicit := parsed.config["NOTIFY_RECOVERY"]; !existing && mode == "tiered" && !explicit {
+		recovery := "1"
+		if !parsed.nonInteractive {
+			value, err := c.promptRecovery(parsed.lang, true, true)
+			if err != nil {
+				return invalidCLI(err)
+			}
+			recovery = value
+		}
+		parsed.config["NOTIFY_RECOVERY"] = recovery
 	}
 
 	feishuNeedsDeliveryTest := !parsed.skipFeishu && (changes.feishu || changes.selectRecipient)

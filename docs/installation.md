@@ -207,7 +207,8 @@ sudo ./security-update-notify install
 - Telegram Bot Token / Chat ID；和/或
 - 飞书 App ID / 隐藏输入的 App Secret，然后从自动扫描结果中选择接收人；
 - 每日检查时间，默认 `09:00`；
-- 重复提醒策略，新安装默认使用分级提醒（`tiered`）；
+- 同一问题持续存在时，可选仅一次、每天一次、每 N 天一次或智能分级提醒。新安装回车选择第 4 项 `tiered`。选仅一次会再次确认，持续的紧急故障也不会重复提醒。
+- 新装分级模式下默认开启重要或紧急故障的恢复通知，输入 `n` 可关闭。确认前请核对每日检查时间和提醒策略。
 - 首次配置飞书或更换应用、App Secret、接收人时，是否在提交前发送一条飞书验证消息（默认发送，输入 `n` 可跳过）。其他情况下可选择在安装后测试所有已配置的平台。
 
 如果想跳过交互式语言选择，可在命令行加 `--lang zh` 或 `--lang en`。
@@ -344,6 +345,8 @@ curl -fsSL https://dl.ll.cd/security-update-notify/sun.sh | sudo /bin/bash -p -s
 ```
 
 已安装 SUN 后，也可以直接运行 `sudo security-update-notify upgrade`。一键安装器和内置升级都会优先读取 `https://dl.ll.cd/security-update-notify/latest.json` 并从同一镜像下载签名资产；镜像索引或完整资产集合传输失败时自动回退 GitHub。下载完成后仍会校验 `.sha256`，并用内置 pin 的指纹强制校验 GPG 签名（默认 fail-closed，缺签名即拒绝）后才升级。镜像只提供传输可用性，不是信任根。
+
+3.6.0 升级不会自动为旧安装切换策略或开启恢复通知。运行 `sudo sun`，选 `4 → 2` 调整提醒策略，`4 → 3` 调整每日检查时间，`4 → 4` 调整恢复通知，`4 → 1` 修改接收平台和接收人。只改策略可保留当前凭据和定时器。详见[复查与恢复规则](operations.md#重复提醒策略)。
 
 如果已安装过 SUN，安装器会自动读取 `/etc/security-update-notify/telegram.env` 和现有 timer 时间，并复用未显式覆盖的设置。运行 `sudo security-update-notify configure notifications` 可以事务化更改接收平台、Telegram 配置、飞书应用、App Secret 或接收人。移除接收平台会删除其保存凭据，新增或修改只重复验证受影响的平台；事务提交前的普通失败会触发回滚，恢复边界见下文。旧配置没有 `NOTIFY_CHANNELS` 时按 `telegram` 处理。升级保留已有提醒策略，旧配置没有 `DEDUP_MODE` 时沿用 `daily`。
 

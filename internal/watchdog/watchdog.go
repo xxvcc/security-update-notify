@@ -18,10 +18,16 @@ import (
 
 // Health 是 check_update_health 的结果。
 type Health struct {
-	Attention bool
-	Sig       string // sort -u 的 reason 逗号连接，带尾逗号；无则空
-	TxtZH     string
-	TxtEN     string
+	SystemdKnown        bool
+	Details             []Issue
+	Stopped             bool
+	FailureUnix         int64
+	InstallTimer        bool // dedicated DNF4 install unit overrides apply_updates
+	DNFUsesApplyUpdates bool // active, configuration-controlled timer was confirmed
+	Attention           bool
+	Sig                 string // sort -u 的 reason 逗号连接，带尾逗号；无则空
+	TxtZH               string
+	TxtEN               string
 }
 
 // DiskAvail 是一个挂载点的可用空间（KB）。仅传入实际存在的挂载点，顺序 / 然后 /boot。
@@ -62,30 +68,30 @@ func CheckHealth(in HealthInput) Health {
 	}
 	var reasons []string
 	var zh, en strings.Builder
+	add := func(code, z, e string) {
+		h.Attention = true
+		h.Details = append(h.Details, Issue{code, z, e})
+		reasons = append(reasons, code)
+		zh.WriteString("• " + z + "\n")
+		en.WriteString("• " + e + "\n")
+	}
 
 	queryFailed := in.SystemdQueryFailed || in.TimerEnabled && !in.TimerActiveKnown
+	h.SystemdKnown = !queryFailed && in.TimerActiveKnown
+	h.Stopped = h.SystemdKnown && !in.TimerActive
 	if queryFailed {
-		h.Attention = true
-		reasons = append(reasons, "query")
-		zh.WriteString("• 无法可靠查询 systemd 自动安全更新状态\n")
-		en.WriteString("• Could not reliably query systemd automatic-update state\n")
+		add("query", "无法可靠查询 systemd 自动安全更新状态", "Could not reliably query systemd automatic-update state")
 	}
 	if !in.TimerEnabled {
-		h.Attention = true
-		reasons = append(reasons, "disabled")
-		fmt.Fprintf(&zh, "• 自动安全更新定时器未启用（%s）\n", timer)
-		fmt.Fprintf(&en, "• Automatic security-update timer is not enabled (%s)\n", timer)
+		add("disabled", fmt.Sprintf("自动安全更新定时器未启用（%s）", timer), fmt.Sprintf("Automatic security-update timer is not enabled (%s)", timer))
 	} else if in.TimerActiveKnown && !in.TimerActive {
-		h.Attention = true
-		reasons = append(reasons, "inactive")
-		fmt.Fprintf(&zh, "• 自动安全更新定时器已启用但未激活（%s）\n", timer)
-		fmt.Fprintf(&en, "• Automatic security-update timer is enabled but not active (%s)\n", timer)
+		add("inactive", fmt.Sprintf("自动安全更新定时器已启用但未激活（%s）", timer), fmt.Sprintf("Automatic security-update timer is enabled but not active (%s)", timer))
 	}
 	if in.SvcResult != "" && in.SvcResult != "success" {
-		h.Attention = true
-		reasons = append(reasons, "failed")
-		fmt.Fprintf(&zh, "• 上次自动更新运行失败（%s：%s）\n", svc, in.SvcResult)
-		fmt.Fprintf(&en, "• The last automatic-update run failed (%s: %s)\n", svc, in.SvcResult)
+		if !queryFailed && in.HaveSvcExit && in.SvcExitEpoch > 0 && in.SvcExitEpoch <= in.Now {
+			h.FailureUnix = in.SvcExitEpoch
+		}
+		add("failed", fmt.Sprintf("上次自动更新运行失败（%s：%s）", svc, in.SvcResult), fmt.Sprintf("The last automatic-update run failed (%s: %s)", svc, in.SvcResult))
 	}
 	staleDays := in.StaleDays
 	if staleDays < 0 {
@@ -94,38 +100,23 @@ func CheckHealth(in HealthInput) Health {
 	if staleDays > 0 {
 		if in.HaveSvcExit {
 			if in.SvcExitEpoch <= 0 || (in.Now > 0 && in.SvcExitEpoch > in.Now) {
-				h.Attention = true
-				reasons = append(reasons, "timestamp")
-				fmt.Fprintf(&zh, "• 无法解析自动安全更新服务的上次运行时间（%s）\n", svc)
-				fmt.Fprintf(&en, "• Could not validate the last automatic-update run time (%s)\n", svc)
+				add("timestamp", fmt.Sprintf("无法解析自动安全更新服务的上次运行时间（%s）", svc), fmt.Sprintf("Could not validate the last automatic-update run time (%s)", svc))
 			} else if olderThanDays(in.Now, in.SvcExitEpoch, staleDays) {
 				days := (in.Now - in.SvcExitEpoch) / 86400
-				h.Attention = true
-				reasons = append(reasons, "stale")
-				fmt.Fprintf(&zh, "• 已 %d 天没有成功的自动安全更新（阈值 %d 天）\n", days, staleDays)
-				fmt.Fprintf(&en, "• No successful automatic security update for %d days (threshold %d)\n", days, staleDays)
+				add("stale", fmt.Sprintf("已 %d 天没有成功的自动安全更新（阈值 %d 天）", days, staleDays), fmt.Sprintf("No successful automatic security update for %d days (threshold %d)", days, staleDays))
 			}
 		} else if in.HaveTimerTrigger {
 			if in.TimerTriggerEpoch <= 0 || (in.Now > 0 && in.TimerTriggerEpoch > in.Now) {
-				h.Attention = true
-				reasons = append(reasons, "timestamp")
-				fmt.Fprintf(&zh, "• 无法解析自动安全更新定时器的上次触发时间（%s）\n", timer)
-				fmt.Fprintf(&en, "• Could not validate the last automatic-update timer trigger (%s)\n", timer)
+				add("timestamp", fmt.Sprintf("无法解析自动安全更新定时器的上次触发时间（%s）", timer), fmt.Sprintf("Could not validate the last automatic-update timer trigger (%s)", timer))
 			} else if olderThanDays(in.Now, in.TimerTriggerEpoch, staleDays) {
 				days := (in.Now - in.TimerTriggerEpoch) / 86400
-				h.Attention = true
-				reasons = append(reasons, "never-success")
-				fmt.Fprintf(&zh, "• 自动安全更新定时器已触发过，但没有成功运行记录（最近触发约 %d 天前）\n", days)
-				fmt.Fprintf(&en, "• The automatic-update timer has triggered, but no successful run was recorded (last trigger ~%d days ago)\n", days)
+				add("never-success", fmt.Sprintf("自动安全更新定时器已触发过，但没有成功运行记录（最近触发约 %d 天前）", days), fmt.Sprintf("The automatic-update timer has triggered, but no successful run was recorded (last trigger ~%d days ago)", days))
 			}
 		}
 	}
 	for _, d := range in.Disks {
 		if d.AvailKB < 204800 {
-			h.Attention = true
-			reasons = append(reasons, "disk")
-			fmt.Fprintf(&zh, "• %s 剩余空间不足（%d MB），可能导致更新失败\n", d.Mount, d.AvailKB/1024)
-			fmt.Fprintf(&en, "• Low free space on %s (%d MB); updates may fail\n", d.Mount, d.AvailKB/1024)
+			add("disk", fmt.Sprintf("%s 剩余空间不足（%d MB），可能导致更新失败", d.Mount, d.AvailKB/1024), fmt.Sprintf("Low free space on %s (%d MB); updates may fail", d.Mount, d.AvailKB/1024))
 		}
 	}
 	h.TxtZH = strings.TrimRight(zh.String(), "\n")
@@ -185,7 +176,7 @@ func hasArchTail(s string) bool {
 }
 
 // CollectPending 解析包管理器已经筛选或模拟出的更新：
-//   - dnf：`dnf -q updateinfo list security` 中 $NF 形如包名.架构 的行计数，另计含 critical 的行；
+//   - dnf：按归一化后的包名.架构计数，仅从倒数第二列读取 Critical/Important；
 //   - apt：只采信 `Inst` 候选版本来源中明确的 Debian/Ubuntu security 或 ESM pocket。
 func CollectPending(backend, out string) Pending {
 	if backend == "apt" {
@@ -205,8 +196,7 @@ func CollectPending(backend, out string) Pending {
 			if hasArchTail(last) {
 				p.Count++
 				packages = append(packages, last)
-				lower := strings.ToLower(ln)
-				if strings.Contains(lower, "critical") || strings.Contains(lower, "important") {
+				if len(f) >= 2 && (strings.EqualFold(f[len(f)-2], "Critical/Sec.") || strings.EqualFold(f[len(f)-2], "Important/Sec.")) {
 					p.Crit++
 				}
 			}

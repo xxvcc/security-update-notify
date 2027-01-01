@@ -32,6 +32,12 @@ type fakeInstallerAPI struct {
 	tokenErr       error
 	secret         []byte
 	secretErr      error
+	checkTime      string
+	checkTimeErr   error
+}
+
+func (f *fakeInstallerAPI) ReadExistingCheckTime() (string, error) {
+	return f.checkTime, f.checkTimeErr
 }
 
 func (f *fakeInstallerAPI) Install(ctx context.Context, options installer.Options) (installer.Result, error) {
@@ -119,7 +125,7 @@ func (f *fakeFeishuPreflight) Probe(_ context.Context, appID, secret string) err
 
 func TestFeishuManualDirectoryFallbackStillProbesCredentials(t *testing.T) {
 	feishuClient := &fakeFeishuPreflight{scanErr: errors.New("directory permission denied")}
-	command, fake, _, _ := newInstallTestCommand(t, nil, "\n\n\n2\nou_manual\n", nil)
+	command, fake, _, _ := newInstallTestCommand(t, nil, "\n\n\n\n2\nou_manual\n", nil)
 	command.feishu = feishuClient
 	fake.secret = []byte("app-secret")
 	code := command.run([]string{
@@ -605,7 +611,7 @@ func TestDependencyConfirmationRetriesAndReportsInstallStage(t *testing.T) {
 
 func TestInteractiveFeishuDirectorySelectionPersistsOpenIDWithoutSkippedDelivery(t *testing.T) {
 	feishuClient := &fakeFeishuPreflight{users: []feishu.DirectoryUser{{Name: "User", OpenID: "ou_selected"}}}
-	command, fake, _, _ := newInstallTestCommand(t, nil, "\n\n\n1\n", []string{"app-secret"})
+	command, fake, _, _ := newInstallTestCommand(t, nil, "\n\n\n\n1\n", []string{"app-secret"})
 	command.feishu = feishuClient
 	fake.secret = []byte("app-secret")
 	code := command.run([]string{
@@ -680,7 +686,7 @@ func TestNonInteractiveConfigureAllowsScheduleOnlyChange(t *testing.T) {
 
 func TestTelegramCredentialRetryUpdatesPreparedConfig(t *testing.T) {
 	telegramClient := &fakeTelegramPreflight{getMeErrors: []error{errors.New("rejected"), nil}}
-	command, fake, _, _ := newInstallTestCommand(t, nil, "\n\n\ny\n-200\n", []string{"456:new-token"})
+	command, fake, _, _ := newInstallTestCommand(t, nil, "\n\n\n\ny\n-200\n", []string{"456:new-token"})
 	command.telegram = telegramClient
 	fake.token = "123:old-token"
 	code := command.run([]string{
@@ -749,7 +755,7 @@ func TestInteractiveInputStateMachineRetriesInvalidValues(t *testing.T) {
 }
 
 func TestInteractiveRequiredAndHiddenInputsRetryWhenEmpty(t *testing.T) {
-	command, fake, _, stderr := newInstallTestCommand(t, nil, "\n-100\n\n\nn\n", []string{"", "123:token"})
+	command, fake, _, stderr := newInstallTestCommand(t, nil, "\n-100\n\n\n\nn\n", []string{"", "123:token"})
 	code := command.run([]string{
 		"--lang", "zh", "--notify-channels", "telegram", "--skip-telegram-test",
 	}, false)
@@ -854,7 +860,7 @@ func TestSkipNotifyTestSuppressesFreshFeishuDefaultUnlessSendTestIsExplicit(t *t
 
 func TestFreshFeishuRecipientStrongVerificationStillBlocksOnFailure(t *testing.T) {
 	feishuClient := &fakeFeishuPreflight{sendErr: errors.New("recipient unavailable")}
-	command, fake, _, _ := newInstallTestCommand(t, nil, "\n\n\n", nil)
+	command, fake, _, _ := newInstallTestCommand(t, nil, "\n\n\n\n", nil)
 	command.feishu = feishuClient
 	fake.secret = []byte("app-secret")
 	code := command.run([]string{
@@ -919,7 +925,7 @@ func TestExplicitAdditionalTestFailureIsAdvisoryToCLI(t *testing.T) {
 
 func TestTelegramTemporaryFailureSkipKeepsUnverifiedInput(t *testing.T) {
 	telegramClient := &fakeTelegramPreflight{getMeErrors: []error{temporaryTestError{"connection reset"}}}
-	command, fake, stdout, _ := newInstallTestCommand(t, nil, "\n\nn\n2\n", nil)
+	command, fake, stdout, _ := newInstallTestCommand(t, nil, "\n\n\nn\n2\n", nil)
 	command.telegram = telegramClient
 	fake.token = "123:token"
 	code := command.run([]string{
