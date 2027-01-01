@@ -37,7 +37,7 @@ func Set(dir string, due time.Time) error {
 	return store.WriteInt(File, due.Unix())
 }
 
-// Wait is only invoked by the installed, credential-free systemd helper.
+// Wait starts the helper. The regular service still owns notification delivery.
 func Wait() error {
 	if os.Geteuid() != 0 {
 		return errors.New("urgent recheck requires the installed system service")

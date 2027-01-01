@@ -175,3 +175,43 @@ func TestWaitDoesNotRunWithoutValidRequest(t *testing.T) {
 		t.Fatal("accepted a deadline symlink")
 	}
 }
+
+func TestWaitRetriesOnlyAfterTransientFailures(t *testing.T) {
+	store, cfg := setup(t, "tiered")
+	start := time.Unix(1770000000, 0)
+	if err := Set(store.Dir, start); err != nil {
+		t.Fatal(err)
+	}
+	now := start
+	var calls []string
+	err := wait(store, cfg, func() time.Time { return now }, func(due time.Time) error {
+		if !due.After(now) || due.After(start.Add(2*retryDelay)) {
+			t.Fatalf("unexpected deadline %s", due)
+		}
+		now = due
+		return nil
+	}, func(_ time.Duration, _ string, args ...string) sysexec.Result {
+		calls = append(calls, args[0])
+		switch len(calls) {
+		case 1:
+			return sysexec.Result{Err: errors.New("bus unavailable")}
+		case 2, 4:
+			return sysexec.Result{}
+		case 3:
+			if now.Sub(start) != retryDelay {
+				t.Fatal("did not back off after bus failure")
+			}
+			return sysexec.Result{Code: 1}
+		case 5:
+			if err := Set(store.Dir, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("repeated after cancellation")
+		}
+		return sysexec.Result{}
+	})
+	if err != nil || now.Sub(start) != 2*retryDelay || !slices.Equal(calls, []string{"is-active", "is-active", "start", "is-active", "start"}) {
+		t.Fatalf("calls=%v time=%s err=%v", calls, now.Sub(start), err)
+	}
+}
