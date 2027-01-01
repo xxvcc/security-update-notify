@@ -70,6 +70,10 @@ func checkUpgrade(ver string, lang i18n.Lang, latestRelease func(*http.Client, s
 // 升级已经完成，因此通知显式采用 best-effort 语义并始终返回 0，避免部分双发失败后
 // 外部重试整个命令、重复已经成功的渠道。
 func NotifyUpgradeEvent(cfg *config.Config, ver, from, to string) int {
+	return NotifyUpgradeEventWithCheck(cfg, ver, from, to, "")
+}
+
+func NotifyUpgradeEventWithCheck(cfg *config.Config, ver, from, to, check string) int {
 	if from == "" {
 		from = "unknown"
 	}
@@ -82,6 +86,7 @@ func NotifyUpgradeEvent(cfg *config.Config, ver, from, to string) int {
 	lang := i18n.NormalizeNotify(orDefault(cfg.Get("NOTIFY_LANG"), "zh"))
 	includeIP, publicIP := resolvePublicIP(cfg)
 	upgradeMessage := notify.UpgradeMessage{
+		Check:           check,
 		Lang:            lang,
 		Host:            hostLabel(cfg),
 		IncludePublicIP: includeIP,

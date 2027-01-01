@@ -10,7 +10,6 @@ import signal
 import ssl
 import subprocess
 import tempfile
-import textwrap
 import threading
 
 
@@ -29,8 +28,6 @@ def section(source: str, start: str, end: str) -> str:
 def download_harnesses() -> dict[str, str]:
     sun = (ROOT / "sun.sh").read_text()
     canary = (ROOT / "build/live-canary.sh").read_text()
-    ci = (ROOT / ".github/workflows/ci.yml").read_text()
-    mirror = (ROOT / ".github/workflows/mirror-release.yml").read_text()
     prefix = "#!/bin/bash\nset -euo pipefail\n"
     harnesses = {
         "bootstrap": prefix + "CURL_RETRY_OPTIONS=()\n" + "configure_curl_retry_options() {"
@@ -40,25 +37,11 @@ def download_harnesses() -> dict[str, str]:
         + section(canary, "curl_args=(", "\ncache_key=")
         + '\ndownload_limited "$1" "$2" --cacert "$3" "$4"\n',
     }
-    ci_function = textwrap.dedent(
-        "          download_limited() {"
-        + section(ci, "          download_limited() {", "          github_base=")
-    )
-    # The tested implementation is unchanged apart from trusting this test's
-    # private CA; no machine trust store or production endpoint is changed.
-    ci_function = ci_function.replace(
-        "/usr/bin/curl --disable", '/usr/bin/curl --disable --cacert "$SUN_TEST_CA"'
-    )
-    harnesses["release-ci"] = prefix + ci_function + '\ndownload_limited "$1" "$2" "$4"\n'
-    scripts = mirror.split("<<'DOWNLOAD_SCRIPT'\n")[1:]
-    if len(scripts) != 2:
-        raise AssertionError("expected both mirror download helpers")
-    for name, script in zip(("mirror-verifier", "mirror-deployer"), scripts):
-        body = textwrap.dedent(script.split("          DOWNLOAD_SCRIPT", 1)[0])
-        body = body.replace("curl --disable", 'curl --disable --cacert "$SUN_TEST_CA"')
-        # The standalone helper takes three arguments; adapt the common test
-        # command's additional CA argument before entering its original body.
-        harnesses[name] = prefix + 'set -- "$1" "$2" "$4"\n' + body
+    # Exercise the helper checked out from the trusted workflow revision.
+    # Replace only the test CA and adapt the test driver's extra argument.
+    body = (ROOT / "build/download-limited.sh").read_text()
+    body = body.replace("curl --disable", 'curl --disable --cacert "$SUN_TEST_CA"')
+    harnesses["release-and-mirror"] = prefix + 'set -- "$1" "$2" "$4"\n' + body
     for name, filename in (("docs-zh", "installation.md"), ("docs-en", "installation.en.md")):
         source = (ROOT / "docs" / filename).read_text()
         body = "download_limited() {" + section(source, "download_limited() {", "\nfor asset in ")

@@ -138,30 +138,6 @@ func restoreNamesWithPrefix(names []string, prefix string) []string {
 	return result
 }
 
-func restoreTimestampNames(names []string, prefix, suffix string) []string {
-	result := make([]string, 0)
-	for _, name := range names {
-		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
-			continue
-		}
-		stamp := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
-		if len(stamp) != len("20060102150405") {
-			continue
-		}
-		valid := true
-		for _, character := range stamp {
-			if character < '0' || character > '9' {
-				valid = false
-				break
-			}
-		}
-		if valid {
-			result = append(result, name)
-		}
-	}
-	return result
-}
-
 func unfinishedRestoreArtifact(names []string) string {
 	for _, name := range names {
 		if isRestoreTemporaryName(name, restoreFilePrefix) || isRestoreTemporaryName(name, restorePurgePrefix) ||
@@ -211,21 +187,6 @@ func oldestSnapshotName(names []string, snapshots map[string]regularSnapshot) st
 		}
 	}
 	return oldest
-}
-
-func newestSnapshotName(names []string, snapshots map[string]regularSnapshot) string {
-	newest := ""
-	for _, name := range names {
-		snapshot := snapshots[name]
-		if !snapshot.exists {
-			continue
-		}
-		if newest == "" || snapshot.info.ModTime().After(snapshots[newest].info.ModTime()) ||
-			snapshot.info.ModTime().Equal(snapshots[newest].info.ModTime()) && name > newest {
-			newest = name
-		}
-	}
-	return newest
 }
 
 func (d *restoreDirectory) readRegular(name string, maxBytes int64) (regularSnapshot, error) {
@@ -590,10 +551,21 @@ func (d *restoreDirectory) publishTemporary(temporary, destination string, commi
 	return published, false, nil
 }
 
-// removeValidated first moves the current directory entry to a private name.
+func (d *restoreDirectory) removeValidated(name string, expected regularSnapshot) error {
+	if err := d.unlinkValidated(name, expected); err != nil {
+		return err
+	}
+	if err := d.sync(); err != nil {
+		return d.recordConflict("sync validated file removal", err)
+	}
+	return nil
+}
+
+// unlinkValidated first moves the current directory entry to a private name.
 // The move and subsequent inode/content check bind deletion to the exact file
 // that was validated, while a concurrent replacement remains at destination.
-func (d *restoreDirectory) removeValidated(name string, expected regularSnapshot) error {
+// Callers must sync the directory before committing the next recovery phase.
+func (d *restoreDirectory) unlinkValidated(name string, expected regularSnapshot) error {
 	placeholder, quarantine, err := d.newTemporary(restorePurgePrefix)
 	if err != nil {
 		return err
@@ -611,9 +583,6 @@ func (d *restoreDirectory) removeValidated(name string, expected regularSnapshot
 	if readErr == nil && sameRenamedRegularSnapshot(moved, expected) {
 		if err := d.remove(quarantine); err != nil {
 			return fmt.Errorf("remove validated file retained at %s: %w", d.host(quarantine), err)
-		}
-		if err := d.sync(); err != nil {
-			return d.recordConflict("sync validated file removal", err)
 		}
 		return nil
 	}

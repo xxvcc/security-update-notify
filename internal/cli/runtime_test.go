@@ -4,11 +4,16 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/xxvcc/security-update-notify/internal/lock"
 	"github.com/xxvcc/security-update-notify/internal/run"
 	"github.com/xxvcc/security-update-notify/internal/sysexec"
 )
@@ -99,7 +104,7 @@ CHECK_SELF_UPDATE=0
 	}
 	for _, want := range []string{
 		"OK config readable",
-		"OK timer enabled",
+		"OK timer enabled and active",
 		"OK package unattended-upgrades fully installed",
 		"SKIP Telegram connectivity check",
 		"SKIP automatic security-update mechanism health check disabled",
@@ -110,6 +115,98 @@ CHECK_SELF_UPDATE=0
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("doctor output missing %q: %q", want, stdout)
 		}
+	}
+}
+
+func TestManualTestRequiresOneLockAndCheckedConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		busy       bool
+		reject     bool
+		wantCode   int
+		wantChecks int32
+		wantSends  int32
+	}{
+		{name: "timeout", busy: true, wantCode: 75},
+		{name: "failed doctor after waiting", reject: true, wantCode: 1, wantChecks: 1},
+		{name: "successful doctor and both sends", wantChecks: 1, wantSends: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := writeRuntimeConfig(t, `
+CONFIG_VERSION=4
+NOTIFY_CHANNELS=telegram
+TELEGRAM_BOT_TOKEN=123:test
+TELEGRAM_CHAT_ID=-111
+HOST_LABEL=fixture
+BACKEND=apt
+INCLUDE_PUBLIC_IP=0
+CHECK_UPDATE_HEALTH=0
+CHECK_SELF_UPDATE=0
+CHECK_EOL=0`)
+			lockPath := filepath.Join(t.TempDir(), "runtime.lock")
+			t.Setenv("SECURITY_UPDATE_NOTIFY_ENV", env)
+			t.Setenv("SECURITY_UPDATE_NOTIFY_STATE_DIR", t.TempDir())
+			t.Setenv("SECURITY_UPDATE_NOTIFY_LOG_FILE", filepath.Join(t.TempDir(), "sun.log"))
+			t.Setenv("SECURITY_UPDATE_NOTIFY_LOCK_FILE", lockPath)
+			t.Setenv("SECURITY_UPDATE_NOTIFY_APT_PERIODIC_CONF", writeRuntimeConfig(t, `APT::Periodic::Unattended-Upgrade "1";`))
+			t.Setenv("PATH", runtimeCommandPath(t))
+			query := &cliSystemdQuery{enabled: map[string]bool{
+				"security-update-notify.timer": true, "apt-daily-upgrade.timer": true,
+			}}
+			var checks, sends atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if unlock, held, err := lock.Acquire(lockPath); err != nil || held {
+					if held {
+						unlock()
+					}
+					t.Errorf("request made without runtime lock: acquired=%v err=%v", held, err)
+				}
+				switch r.URL.Path {
+				case "/bot123:test/getMe":
+					checks.Add(1)
+					if tc.reject {
+						w.WriteHeader(http.StatusUnauthorized)
+						io.WriteString(w, `{"ok":false}`)
+						return
+					}
+					// Even if an external editor changes the file after getMe,
+					// both sends must use the original checked snapshot.
+					if err := os.WriteFile(env, []byte("UNKNOWN_KEY=changed\n"), 0o600); err != nil {
+						t.Error(err)
+					}
+				case "/bot123:test/sendMessage":
+					sends.Add(1)
+					if checks.Load() != 1 || r.FormValue("chat_id") != "-111" {
+						t.Error("message did not use the checked configuration")
+					}
+				default:
+					t.Error("unexpected Telegram request")
+				}
+				io.WriteString(w, `{"ok":true}`)
+			}))
+			defer server.Close()
+			t.Setenv("SECURITY_UPDATE_NOTIFY_TELEGRAM_BASE_URL", server.URL)
+			release, acquired, err := lock.Acquire(lockPath)
+			if err != nil || !acquired {
+				t.Fatalf("acquire fixture lock: acquired=%v err=%v", acquired, err)
+			}
+			args := []string{"test", "--send-test", "--simulate-reboot", "--no-dedupe", "--lang", "en"}
+			if tc.busy {
+				defer release()
+				if rc := Main("3.3.3", []string{"run"}); rc != 0 {
+					t.Fatalf("scheduled check no longer skips busy lock: %d", rc)
+				}
+				args = append(args, "--wait-lock", "0")
+			} else {
+				time.AfterFunc(50*time.Millisecond, release)
+			}
+			out, errOut, rc := captureCLIOutput(t, func() int {
+				return mainWithSystemd("3.3.3", args, query)
+			})
+			if rc != tc.wantCode || checks.Load() != tc.wantChecks || sends.Load() != tc.wantSends {
+				t.Fatalf("rc=%d checks=%d sends=%d stdout=%q stderr=%q", rc, checks.Load(), sends.Load(), out, errOut)
+			}
+		})
 	}
 }
 
@@ -127,11 +224,22 @@ func TestRunModeParsingAndModePrecedence(t *testing.T) {
 		{name: "unknown", args: []string{"run", "--unknown"}, want: 2},
 		{name: "missing wait", args: []string{"run", "--wait-lock"}, want: 2},
 		{name: "invalid wait", args: []string{"run", "--wait-lock", "3601"}, want: 2},
+		{name: "test missing wait", args: []string{"test", "--wait-lock"}, want: 2},
+		{name: "test invalid wait", args: []string{"test", "--wait-lock", "-1"}, want: 2},
 		{name: "missing language", args: []string{"run", "--lang"}, want: 2},
 		{name: "invalid language", args: []string{"run", "--lang", "fr"}, want: 2},
 		{name: "missing from", args: []string{"run", "--upgrade-from"}, want: 2},
 		{name: "missing to", args: []string{"run", "--upgrade-to"}, want: 2},
 		{name: "disabled upgrade notification", args: []string{"run", "--notify-upgrade-event", "--upgrade-from", "2.9.9", "--upgrade-to", "3.0.1"}, want: 0},
+		{name: "upgrade check passed", args: []string{"--notify-upgrade-event", "--upgrade-check", "passed"}, want: 0},
+		{name: "upgrade check failed", args: []string{"--notify-upgrade-event", "--upgrade-check", "failed"}, want: 0},
+		{name: "upgrade check skipped", args: []string{"--notify-upgrade-event", "--upgrade-check", "skipped"}, want: 0},
+		{name: "upgrade check omitted value", args: []string{"--notify-upgrade-event", "--upgrade-check"}, want: 2},
+		{name: "upgrade check invalid", args: []string{"--notify-upgrade-event", "--upgrade-check", "other"}, want: 2},
+		{name: "upgrade check only for events", args: []string{"upgrade", "--upgrade-check", "passed"}, want: 2},
+		{name: "check rejects opt-in", args: []string{"check-upgrade", "--allow-best-effort"}, want: 2},
+		{name: "doctor rejects opt-in", args: []string{"doctor", "--allow-best-effort"}, want: 2},
+		{name: "upgrade accepts opt-in", args: []string{"upgrade", "--allow-best-effort", "--help"}, want: 0},
 		{name: "doctor cannot become upgrade", args: []string{"doctor", "--upgrade"}, want: 2},
 		{name: "check cannot become upgrade", args: []string{"check-upgrade", "--upgrade"}, want: 2},
 		{name: "internal event cannot become upgrade", args: []string{"run", "--notify-upgrade-event", "--upgrade"}, want: 2},
@@ -257,7 +365,12 @@ func (*cliSystemdQuery) Available() bool { return true }
 
 func (q *cliSystemdQuery) IsEnabled(unit string) bool { return q.enabled[unit] }
 
-func (*cliSystemdQuery) ShowValue(string, string) (string, bool) { return "", true }
+func (*cliSystemdQuery) ShowValue(unit, property string) (string, bool) {
+	if unit == "security-update-notify.timer" && property == "ActiveState" {
+		return "active", true
+	}
+	return "", true
+}
 
 func writeCLICommand(t *testing.T, dir, name, body string) {
 	t.Helper()

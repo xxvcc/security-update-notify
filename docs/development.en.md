@@ -4,13 +4,17 @@
 
 This guide is only for contributors and maintainers. Normal installation and operations do not require these commands. Run the gates below from a complete Git source checkout; signed release archives intentionally omit the `cmd/`, `internal/`, `build/`, and workflow sources.
 
+The CI classification test requires Python 3 and PyYAML (`python3-yaml` on Debian and Ubuntu).
+
 ## Validate source changes
 
 The following gates can run while the source checkout still has uncommitted changes:
 
 ```bash
 set -euo pipefail
-bash -n sun.sh build/*.sh
+for script in sun.sh build/*.sh; do
+  bash -n "$script"
+done
 shellcheck -s bash -S info sun.sh build/*.sh
 unformatted="$(find cmd internal -type f -name '*.go' -print0 | sort -z | xargs -0 gofmt -l)"
 test -z "$unformatted"
@@ -25,10 +29,8 @@ go test -race -covermode=atomic -coverprofile="$coverage_file" ./...
 total="$(go tool cover -func="$coverage_file" | awk '/^total:/ {sub(/%$/, "", $3); print $3}')"
 awk -v total="$total" 'BEGIN { exit !(total + 0 >= 75.0) }'
 build/archive-safety-test.sh
+python3 -I build/ci-gates-test.py
 build/reproducibility-check.sh linux amd64
-docker run --rm -e SUN_CONTAINER_TEST=1 -v "$PWD:/src:ro" debian:12 bash /src/build/compat-test.sh
-docker run --rm -e SUN_CONTAINER_TEST=1 -v "$PWD:/src:ro" debian:12 bash /src/build/rollback-test.sh
-docker run --rm -e SUN_CONTAINER_TEST=1 -v "$PWD:/src:ro" debian:12 bash /src/build/interactive-test.sh
 rm -f -- "$coverage_file"
 trap - EXIT
 ```
@@ -85,17 +87,27 @@ set -euo pipefail
 [[ -z "$(git status --porcelain=v1)" ]]
 package_commit="$(git rev-parse HEAD)"
 package_work="$(mktemp -d /tmp/security-update-notify-package.XXXXXX)"
+trap 'rm -rf -- "$package_work"' EXIT
 git clone --no-tags --depth 1 "file://$(pwd -P)" "$package_work/source"
 (
   cd "$package_work/source"
   [[ "$(git rev-parse HEAD)" == "$package_commit" ]]
   package_epoch="$(git show -s --format=%ct HEAD)"
   go run ./cmd/sun-release package --sign off \
-    --source-date-epoch "$package_epoch" --dist "$package_work/dist"
+    --source-date-epoch "$package_epoch" --dist "$package_work/source/dist"
+  [[ "$(find dist -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 2 ]]
+  (cd dist && sha256sum -c security-update-notify-*.tar.gz.sha256)
+  printf 'commit %s\n' "$package_commit"
+  sha256sum dist/security-update-notify-*.tar.gz
+  for gate in compat rollback interactive; do
+    docker run --rm -e SUN_CONTAINER_TEST=1 -v "$PWD:/src:ro" debian:12 bash "/src/build/$gate-test.sh"
+  done
 )
-(cd "$package_work/dist" && sha256sum -c security-update-notify-*.tar.gz.sha256)
-[[ "$(find "$package_work/dist" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 2 ]]
+rm -rf -- "$package_work"
+trap - EXIT
 ```
+
+The three Debian lifecycle tests require the archive built from the same source snapshot. Run them after committing, using the read-only mount of the isolated clone in the block above. Record the printed commit and SHA-256 digest.
 
 The unsigned gate uses a separate shallow clone of the exact source commit without release tag refs, as CI does. An official tagged checkout still rejects `--sign off`; use the signed-release procedure for publication.
 

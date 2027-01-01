@@ -15,36 +15,42 @@ import (
 	"github.com/xxvcc/security-update-notify/internal/telegram"
 )
 
-func (c *installCommand) makePreflight(parsed *installArguments, effective, original map[string]string, existing bool) installer.PreflightFunc {
-	channels, _ := normalizeCLIChannels(effective["NOTIFY_CHANNELS"])
-	originalChannels := ""
-	if existing {
-		originalChannels = original["NOTIFY_CHANNELS"]
-		if originalChannels == "" {
-			originalChannels = "telegram"
-		}
-		originalChannels, _ = normalizeCLIChannels(originalChannels)
+type notificationChanges struct {
+	telegram        bool
+	feishu          bool
+	selectRecipient bool
+}
+
+// Compare effective values, including token rotations for the same bot. An
+// explicitly supplied Feishu secret always requires validation, since the
+// installed secret may be encrypted and isn't read for comparison.
+func compareNotifications(original, effective map[string]string, suppliedFeishuSecret bool) notificationChanges {
+	previous, _ := normalizeCLIChannels(original["NOTIFY_CHANNELS"])
+	channels := effective["NOTIFY_CHANNELS"] // normalized by completeRequiredInputs
+	feishuEnabled := selectedCLIChannel(channels, "feishu")
+	return notificationChanges{
+		telegram: selectedCLIChannel(channels, "telegram") && (!selectedCLIChannel(previous, "telegram") ||
+			original["TELEGRAM_BOT_TOKEN"] != effective["TELEGRAM_BOT_TOKEN"] ||
+			original["TELEGRAM_CHAT_ID"] != effective["TELEGRAM_CHAT_ID"]),
+		feishu: feishuEnabled && (!selectedCLIChannel(previous, "feishu") || suppliedFeishuSecret ||
+			original["FEISHU_APP_ID"] != effective["FEISHU_APP_ID"] ||
+			original["FEISHU_RECEIVE_ID"] != effective["FEISHU_RECEIVE_ID"]),
+		selectRecipient: feishuEnabled && effective["FEISHU_RECEIVE_ID"] == "",
 	}
-	_, telegramTokenChanged := parsed.config["TELEGRAM_BOT_TOKEN"]
-	_, telegramChatChanged := parsed.config["TELEGRAM_CHAT_ID"]
-	telegramChanged := selectedCLIChannel(channels, "telegram") &&
-		(!existing || !selectedCLIChannel(originalChannels, "telegram") || telegramTokenChanged || telegramChatChanged)
-	_, feishuAppChanged := parsed.config["FEISHU_APP_ID"]
-	_, feishuReceiverChanged := parsed.config["FEISHU_RECEIVE_ID"]
-	feishuChanged := selectedCLIChannel(channels, "feishu") &&
-		(!existing || !selectedCLIChannel(originalChannels, "feishu") || feishuAppChanged || feishuReceiverChanged || len(parsed.feishuSecret) > 0)
-	needsDirectory := selectedCLIChannel(channels, "feishu") && effective["FEISHU_RECEIVE_ID"] == ""
-	if (!telegramChanged || parsed.skipTelegram) && (!feishuChanged || parsed.skipFeishu) && !needsDirectory && !parsed.verifyFeishu {
+}
+
+func (c *installCommand) makePreflight(parsed *installArguments, changes notificationChanges) installer.PreflightFunc {
+	if (!changes.telegram || parsed.skipTelegram) && (!changes.feishu || parsed.skipFeishu) && !changes.selectRecipient && !parsed.verifyFeishu {
 		return nil
 	}
 	return func(ctx context.Context, prepared *installer.Prepared) error {
-		if telegramChanged && selectedCLIChannel(prepared.Config["NOTIFY_CHANNELS"], "telegram") && !parsed.skipTelegram {
+		if changes.telegram && selectedCLIChannel(prepared.Config["NOTIFY_CHANNELS"], "telegram") && !parsed.skipTelegram {
 			if err := c.telegramPreflight(ctx, parsed, prepared); err != nil {
 				return err
 			}
 		}
 		if selectedCLIChannel(prepared.Config["NOTIFY_CHANNELS"], "feishu") &&
-			((feishuChanged && !parsed.skipFeishu) || prepared.Config["FEISHU_RECEIVE_ID"] == "" || parsed.verifyFeishu) {
+			((changes.feishu && !parsed.skipFeishu) || prepared.Config["FEISHU_RECEIVE_ID"] == "" || parsed.verifyFeishu) {
 			if err := c.feishuPreflight(ctx, parsed, prepared); err != nil {
 				return err
 			}

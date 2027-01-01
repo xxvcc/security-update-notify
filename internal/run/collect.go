@@ -87,13 +87,19 @@ func Collect(cfg *config.Config, f Flags) Input {
 	}
 	notifyLang := i18n.NormalizeNotify(orDefault(cfg.Get("NOTIFY_LANG"), "zh"))
 
-	includeIP, publicIP := resolvePublicIP(cfg)
+	// Resolve an external IP only after at least one channel is ready to send.
+	includeIP := truthyLooseDefault(cfg.Get("INCLUDE_PUBLIC_IP"), true)
+	publicIP := ""
+	if includeIP {
+		publicIP = cfg.Get("PUBLIC_IP")
+	}
 
 	in := Input{
 		Host:            hostLabel(cfg),
 		Backend:         be,
 		NotifyLang:      notifyLang,
-		IncludePublicIP: includeIP,
+		IncludePublicIP: includeIP && publicIP != "",
+		Compact:         cfg.Get("DEDUP_MODE") == "tiered",
 		PublicIP:        publicIP,
 		OS:              orDefault(o.PrettyName, "unknown"),
 		Kernel:          kernelRelease(),
@@ -101,6 +107,9 @@ func Collect(cfg *config.Config, f Flags) Input {
 		Version:         f.Version,
 		SendOK:          f.TestOK || cfg.Get("NOTIFY_OK") == "1",
 		NoDedupe:        f.NoDedupe,
+		Test:            f.TestOK || f.TestReboot,
+		HealthEnabled:   truthyLooseDefault(cfg.Get("CHECK_UPDATE_HEALTH"), true),
+		EOLEnabled:      truthyLooseDefault(cfg.Get("CHECK_EOL"), true),
 	}
 
 	if f.TestReboot {
@@ -114,9 +123,9 @@ func Collect(cfg *config.Config, f Flags) Input {
 	persistPatchState := !f.NoStateWrites && !f.TestReboot && !f.TestOK
 	skipSelfUpdate := f.NoStateWrites || f.TestReboot || f.TestOK
 	in.Health, in.Pending, in.Patch, in.EOL = collectWatchdog(cfg, be, o, in.Restart, f.Version, persistPatchState, false, skipSelfUpdate)
-	in.RecoveryKnown = in.Restart.ProbeIssue == "" && in.Pending.Known && !in.Patch.SelfUpdateCheckErr &&
-		(!truthyLooseDefault(cfg.Get("CHECK_EOL"), true) || in.EOL.Known)
-	if be == "dnf" && len(in.Pending.Packages) > 0 {
+	in.RecoveryKnown = in.Restart.ProbeIssue == "" && in.Pending.Known && !in.Patch.StateError && !in.Patch.SelfUpdateCheckErr &&
+		(!in.EOLEnabled || in.EOL.Known)
+	if !f.TestReboot && be == "dnf" && len(in.Pending.Packages) > 0 {
 		pkgs := in.Pending.Packages
 		if len(pkgs) > 40 {
 			pkgs = pkgs[:40]

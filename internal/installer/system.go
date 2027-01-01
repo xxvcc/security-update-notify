@@ -4,27 +4,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
-
 	"strings"
 
 	"github.com/xxvcc/security-update-notify/internal/aptconfig"
+	"github.com/xxvcc/security-update-notify/internal/installer/policybackup"
 )
 
 const aptPeriodicConfig = aptconfig.Periodic
+const aptUnattendedPath = "/etc/apt/apt.conf.d/52unattended-upgrades-security-update-notify"
+const needrestartPolicyPath = "/etc/needrestart/conf.d/99-security-update-notify-report-only.conf"
 
 const (
-	aptPeriodicPath          = "/etc/apt/apt.conf.d/20auto-upgrades"
-	aptStableBackupPath      = aptPeriodicPath + ".security-update-notify.bak"
-	aptAbsentMarkerPath      = aptPeriodicPath + ".security-update-notify.absent.bak"
-	aptLegacyAbsentPath      = aptPeriodicPath + ".security-update-notify.absent"
-	aptDependencyProofPath   = aptPeriodicPath + ".security-update-notify.dependency-default.bak"
-	aptAbsentMarkerContents  = "security-update-notify: original file absent\n"
-	dnfAutomaticPath         = "/etc/dnf/automatic.conf"
-	dnfStableBackupPath      = dnfAutomaticPath + ".security-update-notify.bak"
-	dnfAbsentMarkerPath      = dnfAutomaticPath + ".security-update-notify.absent.bak"
-	dnfDependencyProofPath   = dnfAutomaticPath + ".security-update-notify.dependency-default.bak"
-	dnfAbsentMarkerContents  = "security-update-notify: original file absent; engine=dnf4\n"
-	dnf5AbsentMarkerContents = "security-update-notify: original file absent; engine=dnf5\n"
+	aptPeriodicPath          = policybackup.APTPath
+	aptStableBackupPath      = aptPeriodicPath + policybackup.Stable
+	aptAbsentMarkerPath      = aptPeriodicPath + policybackup.Absent
+	aptLegacyAbsentPath      = aptPeriodicPath + policybackup.LegacyAbsent
+	aptDependencyProofPath   = aptPeriodicPath + policybackup.Proof
+	aptAbsentMarkerContents  = policybackup.APTAbsent
+	dnfAutomaticPath         = policybackup.DNFPath
+	dnfStableBackupPath      = dnfAutomaticPath + policybackup.Stable
+	dnfAbsentMarkerPath      = dnfAutomaticPath + policybackup.Absent
+	dnfDependencyProofPath   = dnfAutomaticPath + policybackup.Proof
+	dnfAbsentMarkerContents  = policybackup.DNF4Absent
+	dnf5AbsentMarkerContents = policybackup.DNF5Absent
 )
 
 const aptUnattendedPolicy = `// 本地策略：永不自动重启。发行版软件包保留其默认 Origins-Pattern 安全规则。

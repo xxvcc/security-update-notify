@@ -42,13 +42,18 @@ jobs:
              [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
              [[ ! "$BASE_SHA" =~ ^0+$ ]] &&
              git cat-file -e "$BASE_SHA^{commit}" && git cat-file -e "$HEAD_SHA^{commit}"; then
-            full_ci=false
-            while IFS= read -r -d '' path; do
-              case "$path" in
-                .env.example|CHANGELOG.md|README.md|README.en.md|docs/*) ;;
-                *) full_ci=true; break ;;
-              esac
-            done < <(git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA")
+            paths="$(mktemp)"
+            trap 'rm -f -- "$paths"' EXIT
+            # Only a successful, nonempty diff can prove a docs-only change.
+            if git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA" >"$paths" && [[ -s "$paths" ]]; then
+              full_ci=false
+              while IFS= read -r -d '' path; do
+                case "$path" in
+                  .env.example|CHANGELOG.md|README.md|README.en.md|docs/*) ;;
+                  *) full_ci=true; break ;;
+                esac
+              done <"$paths"
+            fi
           fi
           echo "full_ci=$full_ci" | tee -a "$GITHUB_OUTPUT"
 
@@ -67,7 +72,7 @@ jobs:
       - name: Set up pinned Go toolchain
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.10'
+          go-version: '1.26.12'
           check-latest: false
           cache: false
 
@@ -104,7 +109,7 @@ jobs:
       - name: Set up pinned Go toolchain
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.10'
+          go-version: '1.26.12'
           check-latest: false
           cache: false
 
@@ -174,55 +179,33 @@ jobs:
       - name: Set up pinned Go toolchain
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.10'
+          go-version: '1.26.12'
           check-latest: false
           cache: false
 
       - name: Syntax-check the retained Shell gates
+        id: shell_syntax
         run: |
-          bash -n \
-            sun.sh \
-            build/archive-safety-test.sh \
-            build/bootstrap-test.sh \
-            build/build.sh \
-            build/compat-test.sh \
-            build/container-lifecycle-test.sh \
-            build/dnf5-versionlock-test.sh \
-            build/interactive-test.sh \
-            build/live-canary.sh \
-            build/reproducibility-check.sh \
-            build/rocky-bootstrap-test.sh \
-            build/rpm-best-effort-test.sh \
-            build/rollback-test.sh \
-            build/runtime-lock-test.sh
+          set -euo pipefail
+          for script in sun.sh build/*.sh; do
+            bash -n "$script"
+          done
 
       - name: ShellCheck the retained Shell gates
+        run: shellcheck -s bash -S info sun.sh build/*.sh
+
+      - name: Test CI decisions and release workflows
         run: |
-          shellcheck -s bash -S info \
-            sun.sh \
-            build/archive-safety-test.sh \
-            build/bootstrap-test.sh \
-            build/build.sh \
-            build/compat-test.sh \
-            build/container-lifecycle-test.sh \
-            build/dnf5-versionlock-test.sh \
-            build/interactive-test.sh \
-            build/live-canary.sh \
-            build/reproducibility-check.sh \
-            build/rocky-bootstrap-test.sh \
-            build/rpm-best-effort-test.sh \
-            build/rollback-test.sh \
-            build/runtime-lock-test.sh
+          set -euo pipefail
+          if ! /usr/bin/python3 -I -c 'import yaml'; then
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+          /usr/bin/python3 -I build/ci-gates-test.py
 
       - name: Compile Python test helpers
         run: |
-          python3 -I -m py_compile \
-            build/fake-notify-api.py \
-            build/download-retry-test.py \
-            build/pty-driver.py \
-            build/pty-driver-test.py \
-            build/release-archive-test.py \
-            build/verify-checksum.py
+          python3 -I -m py_compile build/*.py
 
       - name: Test PTY process-group cleanup
         run: python3 -I build/pty-driver-test.py
@@ -241,166 +224,6 @@ jobs:
             exit 1
           fi
           grep -Fq 'refusing to run outside a GitHub-hosted runner' canary-guard.err
-
-      - name: Stable mirror publication invariants
-        run: |
-          python3 -I - <<'PY'
-          from pathlib import Path
-
-          workflow = Path('.github/workflows/mirror-release.yml').read_text(encoding='utf-8')
-          workflow_sha_ref = 'ref: $' + '{{ github.workflow_sha }}'
-          release_sha_ref = 'ref: $' + '{{ github.event.workflow_run.head_sha || inputs.tag }}'
-          upstream_sha_env = 'EXPECTED_HEAD_SHA: $' + '{{ github.event.workflow_run.head_sha }}'
-          stable_concurrency = 'group: signed-release-mirror-stable'
-          concurrency_groups = [
-              line.strip()
-              for line in workflow.splitlines()
-              if line.startswith('      group:')
-          ]
-          if concurrency_groups != [stable_concurrency]:
-              raise SystemExit(
-                  'mirror workflow must globally serialize stable publication: '
-                  f'{concurrency_groups}'
-              )
-          required = [
-              "workflows: ['CI']",
-              'environment: release-mirror',
-              '- name: Validate release identity',
-              '- name: Require immutable release state',
-              workflow_sha_ref,
-              release_sha_ref,
-              'path: released-source',
-              '- name: Bind release tag to the verified commit',
-              upstream_sha_env,
-              'release tag $TAG must be annotated and peel to checked commit $released_sha',
-              'manual mirror dispatches must run from refs/heads/main',
-              'workflow revision $TRUSTED_WORKFLOW_SHA is not contained in protected main',
-              'repos/$GITHUB_REPOSITORY/compare/$released_sha...$default_sha',
-              'release commit $released_sha is not contained in protected main',
-              '- name: Install runtime verification tools',
-              '- name: Prepare bounded HTTPS downloader',
-              '- name: Verify every packaged runtime',
-              '/usr/bin/qemu-aarch64-static',
-              'readelf -W -l "$runtime"',
-              'env -i LC_ALL=C PATH=/usr/bin:/bin',
-              'raise ValueError("runtime output exceeds byte limit")',
-              '"$(wc -c < "$output")" -eq "$((${#expected} + 1))"',
-              '"rel/$tarball" "$version" "$epoch" released-source',
-              '/usr/bin/timeout --signal=TERM --kill-after=5s 180s',
-              'resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))',
-              'gpg --no-options --batch --status-fd=1',
-              'cmp "deploy/$TAG/$asset" "public-check/$asset"',
-              '- name: Confirm GitHub Latest before stable update',
-              '- name: Publish stable bootstrap through forced-command rrsync',
-              '- name: Publish latest manifest last through forced-command rrsync',
-              '"deploy/$TAG/sun.sh" "$MIRROR_USER@$MIRROR_HOST:sun.sh"',
-              'latest.json "$MIRROR_USER@$MIRROR_HOST:latest.json"',
-              'needs: verify-and-sync',
-              'uses: ./.github/workflows/live-canary.yml',
-          ]
-          for item in required:
-              if item not in workflow:
-                  raise SystemExit(f'mirror workflow invariant missing: {item}')
-          ordered = [
-              '- name: Validate release identity',
-              '- name: Require immutable release state',
-              '- name: Checkout the trusted workflow revision',
-              '- name: Checkout the released tag as untrusted data',
-              '- name: Bind release tag to the verified commit',
-              '- name: Install runtime verification tools',
-              '- name: Prepare bounded HTTPS downloader',
-              '- name: Download release assets',
-              '- name: Verify checksum and pinned GPG signature',
-              '- name: Verify every packaged runtime',
-              '- name: Prepare immutable release directory and latest files',
-              '- name: Configure pinned SSH identity',
-              '- name: Upload immutable signed release files',
-              '- name: Verify release files through the public mirror',
-              '- name: Confirm GitHub Latest before stable update',
-              '- name: Publish stable bootstrap through forced-command rrsync',
-              '- name: Publish latest manifest last through forced-command rrsync',
-          ]
-          positions = [workflow.index(item) for item in ordered]
-          if positions != sorted(positions):
-              raise SystemExit('stable mirror publication order changed')
-          if '\n  release:\n' in workflow or 'python3 released-source/' in workflow:
-              raise SystemExit('mirror workflow must not run directly from a release tag')
-          if 'GH_TOKEN:' in workflow.split('    steps:', 1)[0]:
-              raise SystemExit('mirror job must not expose GITHUB_TOKEN to every verification step')
-          if '${peeled_sha:-$direct_sha}' in workflow or 'tag_sha=' in workflow:
-              raise SystemExit('mirror workflow must reject lightweight release tags')
-          if 'gpg --batch' in workflow:
-              raise SystemExit('mirror verification must ignore runner GPG option files')
-          if 'gh release download' in workflow or workflow.count('/usr/bin/curl') != 1:
-              raise SystemExit('every release download must use the bounded HTTPS helper')
-          if (workflow.count('resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))') != 2 or
-                  workflow.count('"$RUNNER_TEMP/download-limited"') != 6):
-              raise SystemExit('both bounded HTTPS helpers and all download call sites must remain intact')
-
-          stable = workflow.split(
-              '- name: Confirm GitHub Latest before stable update', 1
-          )[1].split('- name: Remove SSH identity', 1)[0]
-          stable_order = [
-              'latest_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"',
-              '- name: Publish stable bootstrap through forced-command rrsync',
-              '"deploy/$TAG/sun.sh" "$MIRROR_USER@$MIRROR_HOST:sun.sh"',
-              '"$MIRROR_BASE_URL/sun.sh?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT"',
-              'cmp "deploy/$TAG/sun.sh" public-sun.sh',
-              '- name: Publish latest manifest last through forced-command rrsync',
-              'latest.json "$MIRROR_USER@$MIRROR_HOST:latest.json"',
-              '"$MIRROR_BASE_URL/latest.json?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT"',
-              'cmp latest.json public-latest.json',
-          ]
-          stable_positions = [stable.index(item) for item in stable_order]
-          if stable_positions != sorted(stable_positions):
-              raise SystemExit('stable files must use ordered rrsync writes and public read-back')
-          if stable.count('rsync --archive --checksum --delay-updates --chmod=F644') != 2:
-              raise SystemExit('stable publication must contain exactly two delayed rrsync writes')
-          forbidden_remote_execution = [
-              'mirror-lock.sh', 'REMOTE_SCRIPT', 'coproc ', 'flock ',
-              'ssh_command=', '          ssh -i ', 'bash --noprofile',
-              'PUBLISH_SUN', 'PUBLISH_LATEST',
-          ]
-          for item in forbidden_remote_execution:
-              if item in workflow:
-                  raise SystemExit(
-                      f'forced-command rrsync publication must not execute remote commands: {item}'
-                  )
-          if 'RSYNC_RSH=ssh ' not in workflow:
-              raise SystemExit('pinned SSH transport must remain confined to RSYNC_RSH')
-
-          canary = Path('.github/workflows/live-canary.yml').read_text(encoding='utf-8')
-          if 'workflow_call:' not in canary or 'workflow_run:' in canary or '\nconcurrency:' in canary:
-              raise SystemExit('release canary must be directly callable without dropping pending runs')
-          PY
-
-      - name: Release event verifier invariants
-        run: |
-          python3 -I - <<'PY'
-          from pathlib import Path
-
-          workflow = Path('.github/workflows/ci.yml').read_text(encoding='utf-8')
-          release = workflow.split('\n  verify-signed-release:\n', 1)[1]
-          required = [
-              '- name: Prepare bounded release I/O helper',
-              'raise ValueError("input exceeds byte limit")',
-              '/usr/bin/curl --disable --fail --location --silent --show-error',
-              '--max-filesize "$limit"',
-              'resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))',
-              '--output "$part" "$url"',
-              '/usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin',
-              '/usr/bin/timeout --signal=TERM --kill-after=5s 15s "$runtime" --version',
-              '/usr/bin/python3 -I "$RUNNER_TEMP/write-limited.py" 4096 "$runtime_version_part"',
-              'gpg --no-options --batch --status-fd=1 --verify',
-          ]
-          for item in required:
-              if item not in release:
-                  raise SystemExit(f'release verifier invariant missing: {item}')
-          if 'gh release download' in release:
-              raise SystemExit('release verifier must not download assets without a byte limit')
-          if 'environment:' in release.split('    steps:', 1)[0]:
-              raise SystemExit('unprivileged release verifier must not receive an Environment')
-          PY
 
   package:
     if: ${{ github.event_name != 'release' && needs.changes.outputs.full_ci == 'true' }}
@@ -423,7 +246,7 @@ jobs:
       - name: Set up pinned Go toolchain
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.10'
+          go-version: '1.26.12'
           check-latest: false
           cache: false
 
@@ -592,8 +415,8 @@ jobs:
       max-parallel: 3
       matrix:
         image:
-          - 'quay.io/centos/centos:stream9@sha256:6f8045fc4f552544d8a401d61848bafc8d06ca7c11897c5b54a2c37fc419a20a'
-          - 'quay.io/centos/centos:stream10@sha256:99b8fe27dd4958b5dc2630ce35f5f6a7ff7bf9b2b1a72078102fde50d3277550'
+          - 'quay.io/centos/centos:stream9@sha256:b33c02027732769fe042ef2c4b9ae7ba3f60bd9c04cc4bc0bae4ab99b25c9da9'
+          - 'quay.io/centos/centos:stream10@sha256:cd6f26541b81c79888f35ef10f0df31add383717774d84f3b73cec3d742f1a01'
           - 'oraclelinux:8-slim@sha256:aaef2b765b654067ef27e101dfb15c24df2133967575dfcf66bc968ff815c264'
           - 'oraclelinux:9-slim@sha256:33bcb689f7c8e6bd15bcee9a253538bc0b7cafeadb8b1a9d6ac90669c4497ce3'
           - 'oraclelinux:10-slim@sha256:afab39c390428a4fa3c909038c718dd893bc6b06b85bcad86c998fa9d0597c10'
@@ -682,7 +505,7 @@ jobs:
       - name: Set up pinned Go toolchain
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.10'
+          go-version: '1.26.12'
           check-latest: false
           cache: false
 
@@ -698,76 +521,10 @@ jobs:
           sudo apt-get install -y qemu-user-static
 
       - name: Run restore filesystem syscalls on all five architectures
-        run: |
-          set -euo pipefail
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          tests='^(TestPurgeRestorePreservesFileMetadataAndXattrs|TestPurgeRestoresFixedAPTBackupWhenDestinationIsMissing|TestPurgeAPTDoesNotDeleteFixedBackupReplacedDuringCleanup|TestPurgeDNFDoesNotDeleteConfigRecreatedAfterValidatedTargetDisappears|TestRestoreFileRetainsConcurrentDestinationChangedAfterExchange|TestRestoreFileExchangeFallbackPreservesConcurrentWritesAndCompensatesSafely|TestRestoreFileExchangeFallbackPublishesRestoredBytesWhenRenameFlagsAreRejected)$'
-          for arch in amd64 arm64 386 ppc64le s390x; do
-            binary="$work/uninstaller-$arch.test"
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
-              go test -c -o "$binary" ./internal/uninstaller
-            case "$arch" in
-              amd64|386) command=("$binary") ;;
-              arm64) command=(qemu-aarch64-static "$binary") ;;
-              ppc64le) command=(qemu-ppc64le-static "$binary") ;;
-              s390x) command=(qemu-s390x-static "$binary") ;;
-              *) echo "unknown architecture: $arch" >&2; exit 2 ;;
-            esac
-            "${command[@]}" -test.run "$tests" -test.count=1
-          done
+        run: bash build/multiarch-test.sh restore
 
       - name: Run all five packaged architectures
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's/^VERSION="\([^"]*\)"$/\1/p' VERSION)"
-          archive="dist/security-update-notify-${version}.tar.gz"
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          tar -xzf "$archive" -C "$work"
-          package_dir="$work/security-update-notify-$version"
-          config="$work/runtime.env"
-          cat >"$config" <<'EOF'
-          CONFIG_VERSION=4
-          NOTIFY_CHANNELS=telegram
-          TELEGRAM_BOT_TOKEN=123456:fake_TOKEN-value
-          TELEGRAM_CHAT_ID=-100999
-          HOST_LABEL=golden-host
-          BACKEND=apt
-          NOTIFY_LANG=zh
-          INCLUDE_PUBLIC_IP=0
-          CHECK_UPDATE_HEALTH=0
-          CHECK_EOL=0
-          STALE_UPDATE_DAYS=0
-          CHECK_SELF_UPDATE=0
-          EOF
-          chmod 0600 "$config"
-          want="$(python3 -I -c "import json; print({x['name']: x['hash'] for x in json.load(open('internal/golden/testdata/scenarios.json'))}['apt-test-reboot-zh'])")"
-          run_arch() {
-            local arch="$1"
-            local binary="$package_dir/files/security-update-notify-linux-$arch"
-            local -a command
-            case "$arch" in
-              amd64) command=("$binary") ;;
-              arm64) command=(qemu-aarch64-static "$binary") ;;
-              386) command=("$binary") ;;
-              ppc64le) command=(qemu-ppc64le-static "$binary") ;;
-              s390x) command=(qemu-s390x-static "$binary") ;;
-              *) echo "unknown architecture: $arch" >&2; return 2 ;;
-            esac
-            [[ "$("${command[@]}" --version)" == "security-update-notify $version" ]]
-            local got
-            got="$(SECURITY_UPDATE_NOTIFY_ENV="$config" "${command[@]}" \
-              --test-reboot --no-dedupe --dry-run | awk -F '\t' '$1 == "HASH" {print $2}')"
-            [[ "$got" == "$want" ]] || {
-              echo "::error::$arch runtime hash $got != golden $want"
-              return 1
-            }
-            echo "OK linux/$arch $got"
-          }
-          for arch in amd64 arm64 386 ppc64le s390x; do
-            run_arch "$arch"
-          done
+        run: bash build/multiarch-test.sh package
 
   ci-gate:
     name: ci-gate
@@ -787,6 +544,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Require the selected CI tier
+        id: check_tier
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
@@ -800,7 +558,10 @@ jobs:
               if needs[name]["result"] != "success":
                   failures.append(f"{name}={needs[name]['result']}")
 
-          full_ci = needs["changes"].get("outputs", {}).get("full_ci") == "true"
+          tier = needs["changes"].get("outputs", {}).get("full_ci")
+          if tier not in ("true", "false"):
+              raise SystemExit("CI gate rejected missing or invalid full_ci output")
+          full_ci = tier == "true"
           full_jobs = (
               "quality",
               "bootstrap",
@@ -863,6 +624,7 @@ jobs:
           persist-credentials: false
 
       - name: Prepare bounded release I/O helper
+        id: release_io
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/write-limited.py" <<'PY'
@@ -897,6 +659,7 @@ jobs:
           chmod 0600 "$RUNNER_TEMP/write-limited.py"
 
       - name: Download the exact release asset set
+        id: fetch_assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
@@ -944,41 +707,17 @@ jobs:
             echo "::error::unexpected GitHub release asset set"
             exit 1
           fi
-          download_limited() {
-            local limit="$1" output="$2" url="$3" part="${2}.part"
-            rm -f -- "$part"
-            if /usr/bin/python3 -I -c '
-          import os
-          import resource
-          import sys
-
-          limit = int(sys.argv[1])
-          path = sys.argv[2]
-          with open(path, "xb"):
-              pass
-          resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
-          os.execv(sys.argv[3], sys.argv[3:])
-          ' "$limit" "$part" /usr/bin/timeout --signal=TERM --kill-after=5s 180s \
-                /usr/bin/curl --disable --fail --location --silent --show-error \
-                  --connect-timeout 20 --max-time 120 --retry 3 --retry-delay 1 \
-                  --retry-all-errors --retry-max-time 150 --max-filesize "$limit" \
-                  --proto '=https' --proto-redir '=https' --output "$part" "$url" \
-                && mv -f -- "$part" "$output"; then
-              return 0
-            fi
-            rm -f -- "$part"
-            return 1
-          }
           github_base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
           for asset in "${expected_assets[@]}"; do
             limit=1048576
             [[ "$asset" != "$archive" ]] || limit=268435456
-            download_limited "$limit" "rel/$asset" "$github_base/$asset"
+            /bin/bash -p build/download-limited.sh "$limit" "rel/$asset" "$github_base/$asset"
           done
           printf 'BOOTSTRAP_SIGNATURE_ASSET=%s\nBOOTSTRAP_VERSION_NOTATION=%s\n' \
             "$bootstrap_signature_asset" "$bootstrap_version_notation" >> "$GITHUB_ENV"
 
       - name: Verify checksum, pinned signer, and release allowlist
+        id: verify_assets
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |

@@ -9,10 +9,12 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/xxvcc/security-update-notify/internal/filetrust"
+	"github.com/xxvcc/security-update-notify/internal/installer/policybackup"
 	"github.com/xxvcc/security-update-notify/internal/osrel"
 )
 
@@ -63,6 +65,7 @@ type transactionDependency struct {
 
 type transactionJournal struct {
 	Schema                 int                            `json:"schema"`
+	Scope                  string                         `json:"scope,omitempty"`
 	State                  string                         `json:"state"`
 	BackupDir              string                         `json:"backup_dir"`
 	MutationStarted        bool                           `json:"mutation_started"`
@@ -101,6 +104,7 @@ func (i *Installer) beginTransaction(b *backup, private map[string]privateSnapsh
 		privateRecoveryCreated: make(map[string]bool, 2),
 		journal: transactionJournal{
 			Schema:             transactionSchema,
+			Scope:              b.scope,
 			State:              transactionStateActive,
 			BackupDir:          b.dir,
 			RecoverySafe:       true,
@@ -189,12 +193,22 @@ func (tx *installTransaction) captureAutomaticUnits(units []unitSnapshot) error 
 	return tx.write()
 }
 
+// finish returns whether the caller must refrain from rollback. A failed
+// atomic write can report an error after publishing the new journal. In that
+// case cleanup and rollback must both wait for recovery under the install lock.
 func (tx *installTransaction) finish(state string) (bool, error) {
 	if state != transactionStateCommit && state != transactionStateRevert {
 		return false, failure("finalize installation transaction", fmt.Errorf("invalid final transaction state %q", state))
 	}
 	tx.journal.State = state
 	if err := tx.write(); err != nil {
+		if state == transactionStateCommit {
+			if verifyErr := tx.verifyActiveJournal(); verifyErr != nil {
+				return true, errors.Join(err, failure(
+					"commit durability uncertain; rollback skipped and recovery material retained", verifyErr))
+			}
+			tx.journal.State = transactionStateActive
+		}
 		return false, err
 	}
 	if err := tx.cleanupPrivateRecovery(); err != nil {
@@ -203,14 +217,41 @@ func (tx *installTransaction) finish(state string) (bool, error) {
 	return true, tx.removeJournal()
 }
 
-func (tx *installTransaction) write() error {
-	data, err := json.MarshalIndent(tx.journal, "", "  ")
+// A rollback is safe only if the previously synced active journal is still
+// visible. Never remove the runtime underneath a possibly committed journal.
+func (tx *installTransaction) verifyActiveJournal() error {
+	active := tx.journal
+	active.State = transactionStateActive
+	expected, err := encodeTransactionJournal(active)
 	if err != nil {
-		return failure("encode installation transaction journal", err)
+		return err
+	}
+	data, exists, err := tx.installer.readProtectedTransactionFile(tx.path, maxTransactionBytes, 0o600)
+	if err != nil {
+		return err
+	}
+	if !exists || !bytes.Equal(data, expected) {
+		return errors.New("the previous active journal is no longer visible")
+	}
+	return nil
+}
+
+func encodeTransactionJournal(journal transactionJournal) ([]byte, error) {
+	data, err := json.MarshalIndent(journal, "", "  ")
+	if err != nil {
+		return nil, failure("encode installation transaction journal", err)
 	}
 	data = append(data, '\n')
 	if len(data) > maxTransactionBytes {
-		return failure("encode installation transaction journal", errors.New("journal exceeds 1 MiB"))
+		return nil, failure("encode installation transaction journal", errors.New("journal exceeds 1 MiB"))
+	}
+	return data, nil
+}
+
+func (tx *installTransaction) write() error {
+	data, err := encodeTransactionJournal(tx.journal)
+	if err != nil {
+		return err
 	}
 	if err := tx.installer.fs.WriteFileAtomic(tx.path, data, 0o600); err != nil {
 		return failure("write installation transaction journal", err)
@@ -363,6 +404,12 @@ func (i *Installer) syncExistingDirectory(name string) error {
 	if err != nil {
 		return err
 	}
+	if name == "/usr/local/sbin" && info.Mode()&fs.ModeSymlink != 0 {
+		if err := i.validateLocalSbinAlias(info); err != nil {
+			return err
+		}
+		return i.fs.SyncDir("/usr/local/bin")
+	}
 	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("%s must be a real directory", name)
 	}
@@ -376,6 +423,18 @@ func (i *Installer) recoverInterruptedTransaction(ctx context.Context, lockWait 
 	}
 	switch tx.journal.State {
 	case transactionStateCommit, transactionStateRevert:
+		if tx.journal.State == transactionStateCommit {
+			// Earlier installers could start a rollback after a commit rename
+			// and lose the executable. Preserve the evidence for manual repair.
+			if err := i.verifyCommittedRuntime(); err != nil {
+				return failure("verify committed runtime before cleanup; journal retained for repair", err)
+			}
+		}
+		// The rename may have been visible even though its directory sync
+		// failed. Confirm the final state before discarding any recovery data.
+		if err := i.fs.SyncDir(path.Dir(tx.path)); err != nil {
+			return failure("sync final installation transaction before cleanup", err)
+		}
 		if err := tx.cleanupPrivateRecovery(); err != nil {
 			return err
 		}
@@ -419,6 +478,23 @@ func (i *Installer) recoverInterruptedTransaction(ctx context.Context, lockWait 
 	}
 	if _, err := tx.finish(transactionStateRevert); err != nil {
 		return failure("finalize recovered installation", err)
+	}
+	return nil
+}
+
+func (i *Installer) verifyCommittedRuntime() error {
+	if err := i.validateInstalledBinaryParent(); err != nil {
+		return err
+	}
+	info, err := i.fs.Lstat(BinaryPath)
+	if err != nil {
+		return err
+	}
+	if err := filetrust.ValidateRegular(info, int(i.rootOwnerUID), 0o022, true); err != nil {
+		return err
+	}
+	if info.Mode().Perm()&0o111 == 0 || info.Size() <= 0 || info.Size() > 256<<20 {
+		return errors.New("installed runtime is not a usable executable")
 	}
 	return nil
 }
@@ -560,6 +636,13 @@ func (i *Installer) validateTransactionJournal(journal transactionJournal, direc
 	if journal.Schema != transactionSchema || journal.BackupDir != directory {
 		return errors.New("journal schema or backup directory does not match")
 	}
+	requiredPaths := managedPathsFor(journal.Scope)
+	if len(requiredPaths) == 0 {
+		return fmt.Errorf("invalid transaction scope %q", journal.Scope)
+	}
+	if configurationScope(journal.Scope) && (journal.Dependency != nil || journal.AutomaticUnitsCaptured) {
+		return errors.New("configuration journal contains package-manager state")
+	}
 	if journal.State != transactionStateActive && journal.State != transactionStateCommit && journal.State != transactionStateRevert {
 		return fmt.Errorf("invalid journal state %q", journal.State)
 	}
@@ -586,7 +669,7 @@ func (i *Installer) validateTransactionJournal(journal transactionJournal, direc
 	}
 	seenPaths := make(map[string]bool, len(journal.Paths))
 	for _, entry := range journal.Paths {
-		if seenPaths[entry.Path] || !validTransactionPath(entry.Path) {
+		if seenPaths[entry.Path] || (!slices.Contains(requiredPaths, entry.Path) && !validAdditionalPath(journal.Scope, entry.Path)) {
 			return fmt.Errorf("invalid or duplicate transaction path %q", entry.Path)
 		}
 		seenPaths[entry.Path] = true
@@ -596,11 +679,11 @@ func (i *Installer) validateTransactionJournal(journal transactionJournal, direc
 				return err
 			}
 		}
-		if entry.PreserveCurrent && (entry.Exists || entry.Path != aptPeriodicPath && entry.Path != dnfAutomaticPath) {
+		if entry.PreserveCurrent && entry.Path != ConfigPath && (entry.Exists || entry.Path != aptPeriodicPath && entry.Path != dnfAutomaticPath) {
 			return fmt.Errorf("invalid preserve-current snapshot for %s", entry.Path)
 		}
 	}
-	for _, required := range managedPaths {
+	for _, required := range requiredPaths {
 		if !seenPaths[required] {
 			return fmt.Errorf("journal omits managed path %s", required)
 		}
@@ -624,7 +707,14 @@ func (i *Installer) validateTransactionJournal(journal transactionJournal, direc
 	if journal.AutomaticUnitsCaptured && len(journal.AutomaticUnits) == 0 {
 		return errors.New("automatic-unit capture is empty")
 	}
+	if journal.Scope != scopeLegacy && journal.AutomaticUnitsCaptured &&
+		!sameTransactionUnitNames(journal.AutomaticUnits, transactionUnitNames(journal.Scope)) {
+		return errors.New("automatic units do not match transaction scope")
+	}
 	if journal.Dependency != nil {
+		if journal.Scope != scopeLegacy && journal.Dependency.Engine != journal.Scope {
+			return errors.New("dependency engine does not match transaction scope")
+		}
 		if journal.Dependency.State != "mutating" && journal.Dependency.State != "retained" {
 			return errors.New("invalid dependency transaction state")
 		}
@@ -654,36 +744,26 @@ func (i *Installer) validateTransactionJournal(journal transactionJournal, direc
 	return nil
 }
 
-func validDependencyUnits(dependency *transactionDependency) bool {
-	var expected []string
-	switch dependency.Engine {
+func transactionUnitNames(engine string) []string {
+	switch engine {
 	case osrel.EngineAPT:
-		if dependency.Backend != "apt" {
-			return false
-		}
-		expected = []string{"apt-daily.timer", "apt-daily-upgrade.timer", "unattended-upgrades.service"}
+		return []string{"apt-daily.timer", "apt-daily-upgrade.timer", "unattended-upgrades.service"}
 	case osrel.EngineDNF4:
-		if dependency.Backend != "dnf" {
-			return false
-		}
-		expected = []string{"dnf-automatic.timer", "dnf-automatic-notifyonly.timer", "dnf-automatic-download.timer", "dnf-automatic-install.timer"}
+		return []string{"dnf-automatic.timer", "dnf-automatic-notifyonly.timer", "dnf-automatic-download.timer", "dnf-automatic-install.timer"}
 	case osrel.EngineDNF5:
-		if dependency.Backend != "dnf" {
-			return false
-		}
-		expected = []string{"dnf5-automatic.timer", "dnf-automatic.timer"}
+		return []string{"dnf5-automatic.timer", "dnf-automatic.timer"}
 	default:
-		return false
+		return nil
 	}
-	if len(expected) != len(dependency.AutomaticUnits) {
-		return false
+}
+
+func validDependencyUnits(dependency *transactionDependency) bool {
+	expected := transactionUnitNames(dependency.Engine)
+	backend := "dnf"
+	if dependency.Engine == osrel.EngineAPT {
+		backend = "apt"
 	}
-	for index := range expected {
-		if expected[index] != dependency.AutomaticUnits[index] {
-			return false
-		}
-	}
-	return true
+	return len(expected) > 0 && dependency.Backend == backend && slices.Equal(expected, dependency.AutomaticUnits)
 }
 
 func sameTransactionUnitNames(units []transactionUnit, names []string) bool {
@@ -731,7 +811,8 @@ func (i *Installer) rejectOrphanPrivateRecovery() error {
 
 func backupFromTransaction(tx *installTransaction) *backup {
 	b := &backup{
-		dir: tx.journal.BackupDir, paths: make([]string, 0, len(tx.journal.Paths)),
+		scope: tx.journal.Scope,
+		dir:   tx.journal.BackupDir, paths: make([]string, 0, len(tx.journal.Paths)),
 		snapshots:                 make(map[string]nodeSnapshot, len(tx.journal.Paths)),
 		skipDependencyCapturePath: make(map[string]bool), transaction: tx,
 	}
@@ -782,50 +863,35 @@ func validTransactionBackupName(name string) bool {
 			}
 		}
 	}
-	return validBackupTimestamp(stamp) && (len(name) == len(stamp) || len(name) == len("20060102150405-000"))
+	return policybackup.ValidStamp(stamp) && (len(name) == len(stamp) || len(name) == len("20060102150405-000"))
 }
 
-func validTransactionPath(name string) bool {
+func validAdditionalPath(scope, name string) bool {
 	if name == "" || path.Clean(name) != name || !path.IsAbs(name) {
 		return false
 	}
-	for _, allowed := range managedPaths {
-		if name == allowed {
-			return true
-		}
-	}
 	for _, channel := range []string{"telegram", "feishu"} {
-		for _, allowed := range deliveryStatePaths(channel) {
-			if name == allowed {
-				return true
-			}
+		if slices.Contains(deliveryStatePaths(channel), name) {
+			return true
 		}
 	}
 	base := path.Base(name)
 	directory := path.Dir(name)
-	aptBase := path.Base(aptPeriodicPath)
-	if directory == path.Dir(aptPeriodicPath) {
-		if strings.HasPrefix(base, aptBase+".security-update-notify.") && strings.HasSuffix(base, ".bak") {
-			stamp := strings.TrimSuffix(strings.TrimPrefix(base, aptBase+".security-update-notify."), ".bak")
-			return validBackupTimestamp(stamp)
-		}
-		if strings.HasPrefix(base, path.Base(aptStableBackupPath)+".") {
-			return validBackupTimestamp(strings.TrimPrefix(base, path.Base(aptStableBackupPath)+"."))
-		}
-	}
-	if directory == path.Dir(dnfAutomaticPath) && strings.HasPrefix(base, path.Base(dnfStableBackupPath)+".") {
-		return validBackupTimestamp(strings.TrimPrefix(base, path.Base(dnfStableBackupPath)+"."))
+	switch directory {
+	case path.Dir(aptPeriodicPath):
+		return (scope == scopeLegacy || scope == osrel.EngineAPT) &&
+			(policybackup.APT.Stamp(base) != "" || policybackup.LegacyAPT.Stamp(base) != "")
+	case path.Dir(dnfAutomaticPath):
+		return (scope == scopeLegacy || scope == osrel.EngineDNF4 || scope == osrel.EngineDNF5) && policybackup.DNF.Stamp(base) != ""
 	}
 	return false
 }
 
 func validAutomaticUnitName(name string) bool {
-	switch name {
-	case "apt-daily.timer", "apt-daily-upgrade.timer", "unattended-upgrades.service",
-		"dnf-automatic.timer", "dnf-automatic-notifyonly.timer", "dnf-automatic-download.timer",
-		"dnf-automatic-install.timer", "dnf5-automatic.timer":
-		return true
-	default:
-		return false
+	for _, engine := range []string{osrel.EngineAPT, osrel.EngineDNF4, osrel.EngineDNF5} {
+		if slices.Contains(transactionUnitNames(engine), name) {
+			return true
+		}
 	}
+	return false
 }

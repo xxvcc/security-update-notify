@@ -37,6 +37,17 @@ func RenderFeishuCard(m Message) []byte {
 		Tags:     checkCardTags(m, en),
 	}
 
+	if !m.Test && (m.Compact || m.Notice != "") {
+		text := m.compactText()
+		body := strings.TrimPrefix(text, title+"\n")
+		return marshalFeishuCard(meta, []any{cardDiv(limitCardText(body, 9000, en), "normal", "default")}, text, en)
+	}
+	rebootState := requiredState(m.RebootRequired, en)
+	rebootColor := boolColor(m.RebootRequired, "red")
+	if m.KernelAttention && !m.RebootRequired {
+		rebootState = pick(en, "请核对内核状态", "Review kernel status")
+		rebootColor = "orange"
+	}
 	publicIPLabel := "公网 IP"
 	backendLabel := "后端"
 	osLabel := "系统"
@@ -62,11 +73,11 @@ func RenderFeishuCard(m Message) []byte {
 		),
 		cardDivider(),
 		cardGrid(
-			cardCell(pick(en, "整机重启", "Full reboot"), requiredState(m.RebootRequired, en), boolColor(m.RebootRequired, "red")),
+			cardCell(pick(en, "整机重启", "Full reboot"), rebootState, rebootColor),
 			cardCell(pick(en, "服务/进程重启", "Service/process restart"), attentionState(m.RestartAttention, en), boolColor(m.RestartAttention, "orange")),
 		),
 		cardGrid(
-			cardCell(pick(en, "补丁健康", "Patch health"), healthState(m.HealthAttention || m.PatchAttention, en), boolColor(m.HealthAttention || m.PatchAttention, "red")),
+			healthCell(m, en),
 			cardCell(pick(en, "安全支持", "Security support"), supportState(m, en), supportColor(m)),
 		),
 	}
@@ -85,6 +96,8 @@ func RenderFeishuCard(m Message) []byte {
 		elements = appendCardSection(elements,
 			pick(en, "维护详情", "Maintenance details"),
 			limitCardText(restartSummary, 4500, en))
+	} else if m.Test {
+		elements = append(elements, cardCallout(m.recommendation(), "grey"))
 	} else {
 		elements = append(elements, cardCallout(
 			pick(en,
@@ -125,10 +138,7 @@ func RenderFeishuCard(m Message) []byte {
 	}
 
 	if m.Alert {
-		recommendation := pick(en,
-			"请在维护窗口 SSH 登录服务器进行处理。需要整机重启时执行 sudo reboot；仅涉及服务时，请先评估再重启对应服务。",
-			"Handle this during a maintenance window over SSH. Run sudo reboot when a full reboot is required; otherwise review and restart only the affected services.")
-		elements = append(elements, cardCallout(recommendation, "grey"))
+		elements = append(elements, cardCallout(m.recommendation(), "grey"))
 	}
 	elements = append(elements, cardDocsButton(en))
 
@@ -168,7 +178,7 @@ func RenderFeishuUpgradeCard(m UpgradeMessage) []byte {
 		))
 	}
 	elements = append(elements,
-		cardCallout(pick(en, "升级后自检已完成。", "Post-upgrade self-check completed."), "green"),
+		cardCallout(m.checkStatus()),
 		cardDocsButton(en),
 	)
 	return marshalFeishuCard(meta, elements, RenderUpgrade(m), en)
@@ -176,6 +186,12 @@ func RenderFeishuUpgradeCard(m UpgradeMessage) []byte {
 
 func checkCardPresentation(m Message, en bool) (string, string) {
 	switch {
+	case m.Test:
+		return pick(en, "测试通知，请勿据此重启", "TEST · Do not reboot based on this message"), "blue"
+	case m.Notice == "recovery":
+		return pick(en, "✅ 先前告警已恢复", "✅ Previous alert resolved"), "green"
+	case m.Notice == "summary":
+		return pick(en, "安全更新定期摘要", "Scheduled security update summary"), "green"
 	case !m.Alert:
 		return pick(en, "安全更新检查正常", "Security update check OK"), "green"
 	case m.EolAttention:
@@ -183,11 +199,15 @@ func checkCardPresentation(m Message, en bool) (string, string) {
 	case m.HealthAttention:
 		return pick(en, "自动安全更新机制异常", "Automatic security updates need attention"), "red"
 	case m.PatchAttention:
-		return pick(en, "补丁维护风险", "Patch maintenance risk"), "red"
+		color := "red"
+		if m.Compact && !m.Urgent {
+			color = "orange"
+		}
+		return pick(en, "补丁维护风险", "Patch maintenance risk"), color
 	// The self-update notice is informational, so it must not outrank a restart requirement: a host
 	// needing a reboot while a newer SUN release happens to exist would otherwise be presented as a
 	// blue "SUN update available" card, burying the reason the alert actually fired.
-	case m.UpdateAvailable && !m.RebootRequired && !m.RestartAttention:
+	case m.UpdateAvailable && !m.RebootRequired && !m.RestartAttention && !m.KernelAttention:
 		return pick(en, "SUN 新版本可用", "SUN update available"), "blue"
 	default:
 		return pick(en, "主机需要安全维护", "Host maintenance required"), "orange"
@@ -221,11 +241,18 @@ func attentionState(attention, en bool) string {
 	return pick(en, "正常", "Normal")
 }
 
-func healthState(attention, en bool) string {
-	if attention {
-		return pick(en, "异常", "Problem")
+func healthCell(m Message, en bool) map[string]any {
+	label := pick(en, "补丁健康", "Patch health")
+	switch {
+	case m.HealthAttention || m.PatchAttention:
+		return cardCell(label, pick(en, "异常", "Problem"), "red")
+	case !m.HealthEnabled:
+		return cardCell(label, pick(en, "未启用", "Disabled"), "grey")
+	case !m.HealthKnown:
+		return cardCell(label, pick(en, "未知", "Unknown"), "grey")
+	default:
+		return cardCell(label, pick(en, "正常", "Healthy"), "green")
 	}
-	return pick(en, "正常", "Healthy")
 }
 
 func supportState(m Message, en bool) string {
@@ -234,6 +261,12 @@ func supportState(m Message, en bool) string {
 	}
 	if pick(en, m.EolTxtZH, m.EolTxtEN) != "" {
 		return pick(en, "即将结束", "Ending soon")
+	}
+	if !m.EolEnabled {
+		return pick(en, "未启用", "Disabled")
+	}
+	if !m.EolKnown {
+		return pick(en, "未知", "Unknown")
 	}
 	return pick(en, "正常", "Supported")
 }
@@ -244,6 +277,9 @@ func supportColor(m Message) string {
 	}
 	if m.EolTxtZH != "" || m.EolTxtEN != "" {
 		return "orange"
+	}
+	if !m.EolEnabled || !m.EolKnown {
+		return "grey"
 	}
 	return "green"
 }

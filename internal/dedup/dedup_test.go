@@ -442,7 +442,7 @@ func TestChannelStoreUsesIndependentFiles(t *testing.T) {
 func TestTargetFingerprintUsesStableIdentityParts(t *testing.T) {
 	first := TargetFingerprint("telegram", "123456", "-100123")
 	second := TargetFingerprint("telegram", "123456", "-100123")
-	if first != second || !validFingerprint(first) {
+	if first != second || !ValidFingerprint(first) {
 		t.Fatalf("unstable target fingerprint: %q %q", first, second)
 	}
 	for _, changed := range []string{

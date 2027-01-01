@@ -10,6 +10,9 @@ from pathlib import Path
 
 
 VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[._-][0-9A-Za-z]+)?\Z")
+# These exact releases predate the docs/ tree. The trusted verifier selects
+# the schema by the requested version, never by inspecting the archive layout.
+PRE_DOCS_VERSIONS = frozenset({"3.0.0", "3.0.1", "3.0.2", "3.1.0"})
 COMPATIBILITY_INSTALL_SHIM = rb'''#!/bin/sh
 set -eu
 
@@ -79,22 +82,27 @@ def main() -> None:
         "README.en.md": 0o644,
         "VERSION": 0o644,
         "sun.sh": 0o755,
-        "docs/development.en.md": 0o644,
-        "docs/development.md": 0o644,
-        "docs/go-port.md": 0o644,
-        "docs/installation.en.md": 0o644,
-        "docs/installation.md": 0o644,
-        "docs/operations.en.md": 0o644,
-        "docs/operations.md": 0o644,
-        "docs/releasing.en.md": 0o644,
-        "docs/releasing.md": 0o644,
-        "docs/security.en.md": 0o644,
-        "docs/security.md": 0o644,
         "files/needrestart-report-only.conf": 0o644,
         "files/release-signing.pub.asc": 0o644,
         "files/security-update-notify.logrotate": 0o644,
         "files/security-update-notify.service": 0o644,
     }
+    directory_modes = {"": 0o755, "files": 0o755}
+    if version not in PRE_DOCS_VERSIONS:
+        directory_modes["docs"] = 0o755
+        source_modes.update({
+            "docs/development.en.md": 0o644,
+            "docs/development.md": 0o644,
+            "docs/go-port.md": 0o644,
+            "docs/installation.en.md": 0o644,
+            "docs/installation.md": 0o644,
+            "docs/operations.en.md": 0o644,
+            "docs/operations.md": 0o644,
+            "docs/releasing.en.md": 0o644,
+            "docs/releasing.md": 0o644,
+            "docs/security.en.md": 0o644,
+            "docs/security.md": 0o644,
+        })
     elf_arches = {
         "amd64": (2, 1, 62),
         "arm64": (2, 1, 183),
@@ -110,7 +118,6 @@ def main() -> None:
     file_modes.update(compatibility_modes)
     for arch in elf_arches:
         file_modes[f"files/security-update-notify-linux-{arch}"] = 0o755
-    directory_modes = {"": 0o755, "docs": 0o755, "files": 0o755}
     # tarfile normalizes a directory header's trailing slash while preserving
     # internal path spelling, so compare its canonical member names directly.
     expected = {

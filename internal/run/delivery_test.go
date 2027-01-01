@@ -43,6 +43,18 @@ func loadDeliveryConfig(t *testing.T, body string) *config.Config {
 	return cfg
 }
 
+// Exercise the delivery layer with a fixed alert hash.
+func deliverChannels(cfg *config.Config, channels []string, _ delivery.Message, hash, backend, host string,
+	rebootRequired, restartAttention bool, flags Flags, now int64, factory senderFactory,
+) int {
+	in := Input{Host: host, Backend: backend, RecoveryKnown: true}
+	in.Restart.RebootRequired = rebootRequired
+	in.Restart.RestartAttention = restartAttention
+	b := notificationBatch{cfg: cfg, in: in, out: Assemble(in), flags: flags, now: now, factory: factory}
+	_, rc := b.send(channels, hash)
+	return rc
+}
+
 func TestDecryptFeishuSecretKillsDescendants(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "descendant-survived")
@@ -91,11 +103,11 @@ func TestDeliverChannelsPartialFailureDoesNotRepeatSuccess(t *testing.T) {
 			}
 
 			message := delivery.Message{Text: "message", FeishuCard: []byte(`{"schema":"2.0"}`)}
-			rc := deliverChannels(cfg, []string{"telegram", "feishu"}, message, "hash", "apt", "host", true, true, false, 100, factory)
+			rc := deliverChannels(cfg, []string{"telegram", "feishu"}, message, "hash", "apt", "host", true, true, Flags{}, 100, factory)
 			if rc != 1 || *counts["telegram"] != 1 || *counts["feishu"] != 1 {
 				t.Fatalf("first rc=%d counts=%d,%d", rc, *counts["telegram"], *counts["feishu"])
 			}
-			rc = deliverChannels(cfg, []string{"telegram", "feishu"}, message, "hash", "apt", "host", true, true, false, 200, factory)
+			rc = deliverChannels(cfg, []string{"telegram", "feishu"}, message, "hash", "apt", "host", true, true, Flags{}, 200, factory)
 			if rc != 1 || *counts[failed] != 2 {
 				t.Fatalf("second rc=%d failed channel count=%d", rc, *counts[failed])
 			}
@@ -141,7 +153,7 @@ func TestDeliverChannelsReportsStatePersistenceFailure(t *testing.T) {
 		return &fakeSender{name: name, sends: &sends}, nil
 	}
 
-	rc := deliverChannels(cfg, []string{"telegram"}, delivery.Message{Text: "message"}, "hash", "apt", "host", true, true, false, 100, factory)
+	rc := deliverChannels(cfg, []string{"telegram"}, delivery.Message{Text: "message"}, "hash", "apt", "host", true, true, Flags{}, 100, factory)
 	if rc != 1 || sends != 1 {
 		t.Fatalf("rc=%d sends=%d want 1,1", rc, sends)
 	}
@@ -166,7 +178,7 @@ func TestDeliverChannelsAdoptsUnchangedLegacyTargetWithoutResending(t *testing.T
 	factory := func(_ *config.Config, name string) (delivery.Sender, error) {
 		return &fakeSender{name: name, sends: &sends}, nil
 	}
-	if rc := deliverChannels(cfg, []string{"telegram"}, delivery.Message{Text: "message"}, "same-hash", "apt", "host", true, true, false, 200, factory); rc != 0 || sends != 0 {
+	if rc := deliverChannels(cfg, []string{"telegram"}, delivery.Message{Text: "message"}, "same-hash", "apt", "host", true, true, Flags{}, 200, factory); rc != 0 || sends != 0 {
 		t.Fatalf("legacy delivery rc=%d sends=%d want 0,0", rc, sends)
 	}
 	targetPath := filepath.Join(state, "last-alert.telegram.target.sha256")
@@ -179,7 +191,7 @@ func TestDeliverChannelsAdoptsUnchangedLegacyTargetWithoutResending(t *testing.T
 	}
 
 	changed := loadDeliveryConfig(t, "NOTIFY_CHANNELS=telegram\nTELEGRAM_BOT_TOKEN=123456:legacy_token\nTELEGRAM_CHAT_ID=-100999\nDEDUP_MODE=once\n")
-	if rc := deliverChannels(changed, []string{"telegram"}, delivery.Message{Text: "message"}, "same-hash", "apt", "host", true, true, false, 300, factory); rc != 0 || sends != 1 {
+	if rc := deliverChannels(changed, []string{"telegram"}, delivery.Message{Text: "message"}, "same-hash", "apt", "host", true, true, Flags{}, 300, factory); rc != 0 || sends != 1 {
 		t.Fatalf("post-migration changed target rc=%d sends=%d want 0,1", rc, sends)
 	}
 }
@@ -196,13 +208,13 @@ func TestDeliverChannelsTracksStableTelegramBotAndChangedChat(t *testing.T) {
 		return &fakeSender{name: name, sends: &sends}, nil
 	}
 	message := delivery.Message{Text: "message"}
-	if rc := deliverChannels(configFor("123456:first_token", "-100123"), []string{"telegram"}, message, "same-hash", "apt", "host", true, true, false, 100, factory); rc != 0 {
+	if rc := deliverChannels(configFor("123456:first_token", "-100123"), []string{"telegram"}, message, "same-hash", "apt", "host", true, true, Flags{}, 100, factory); rc != 0 {
 		t.Fatalf("initial delivery rc=%d", rc)
 	}
-	if rc := deliverChannels(configFor("123456:rotated_token", "-100123"), []string{"telegram"}, message, "same-hash", "apt", "host", true, true, false, 200, factory); rc != 0 || sends != 1 {
+	if rc := deliverChannels(configFor("123456:rotated_token", "-100123"), []string{"telegram"}, message, "same-hash", "apt", "host", true, true, Flags{}, 200, factory); rc != 0 || sends != 1 {
 		t.Fatalf("same-bot token rotation rc=%d sends=%d want 0,1", rc, sends)
 	}
-	if rc := deliverChannels(configFor("123456:rotated_token", "-100999"), []string{"telegram"}, message, "same-hash", "apt", "host", true, true, false, 300, factory); rc != 0 || sends != 2 {
+	if rc := deliverChannels(configFor("123456:rotated_token", "-100999"), []string{"telegram"}, message, "same-hash", "apt", "host", true, true, Flags{}, 300, factory); rc != 0 || sends != 2 {
 		t.Fatalf("changed chat delivery rc=%d sends=%d want 0,2", rc, sends)
 	}
 	b, err := os.ReadFile(filepath.Join(state, "last-alert.telegram.target.sha256"))
@@ -228,7 +240,7 @@ func TestDeliverChannelsKeepsOldTargetAfterFailedChangedTargetSend(t *testing.T)
 	factory := func(_ *config.Config, name string) (delivery.Sender, error) {
 		return &fakeSender{name: name, sends: &sends, err: errors.New("temporary failure")}, nil
 	}
-	if rc := deliverChannels(cfg, []string{"feishu"}, delivery.Message{Text: "message"}, "same-hash", "apt", "host", true, true, false, 200, factory); rc != 1 || sends != 1 {
+	if rc := deliverChannels(cfg, []string{"feishu"}, delivery.Message{Text: "message"}, "same-hash", "apt", "host", true, true, Flags{}, 200, factory); rc != 1 || sends != 1 {
 		t.Fatalf("failed changed-target delivery rc=%d sends=%d want 1,1", rc, sends)
 	}
 	b, err := os.ReadFile(store.TargetFile)
@@ -253,7 +265,7 @@ func TestDeliverChannelsInstallerPendingMarkerForcesAndClearsDelivery(t *testing
 	factory := func(_ *config.Config, name string) (delivery.Sender, error) {
 		return &fakeSender{name: name, sends: &sends}, nil
 	}
-	if rc := deliverChannels(cfg, []string{"telegram"}, delivery.Message{Text: "message"}, "same-hash", "apt", "host", true, true, false, 200, factory); rc != 0 || sends != 1 {
+	if rc := deliverChannels(cfg, []string{"telegram"}, delivery.Message{Text: "message"}, "same-hash", "apt", "host", true, true, Flags{}, 200, factory); rc != 0 || sends != 1 {
 		t.Fatalf("pending target delivery rc=%d sends=%d want 0,1", rc, sends)
 	}
 	if _, err := os.Stat(store.TargetPendingFile); !os.IsNotExist(err) {

@@ -97,6 +97,7 @@ type FileSystem interface {
 	ReadRegularFile(path string, maxBytes int64) ([]byte, fs.FileInfo, error)
 	OpenFileNoFollow(path string, flag int, perm fs.FileMode) (*os.File, error)
 	WriteFileAtomic(path string, data []byte, perm fs.FileMode) error
+	WriteFileAtomicLike(path string, data []byte, template string, expected fs.FileInfo) error
 	CopyRegularFileAtomic(source, destination string, maxBytes int64) error
 	CopyTrustedRegularFileAtomic(source, destination string, maxBytes int64, ownerUID uint32) error
 	ValidateTrustedRegularFile(source string, maxBytes int64, ownerUID uint32) error
@@ -221,6 +222,12 @@ type ConfirmDependenciesFunc func(context.Context, DependencyRequest) (bool, err
 // schema-4 overrides; absent keys are preserved from an existing install or
 // receive safe defaults on a fresh install.
 type Options struct {
+	// BeforePrepare collects user input after interrupted transactions have
+	// been recovered under the installer lock. The lock policy is fixed first.
+	BeforePrepare        func(context.Context, *Options) error
+	ConfigureOnly        bool
+	UpgradeOnly          bool
+	RuntimeVersion       string
 	Config               map[string]string
 	CheckTime            string
 	Backend              string

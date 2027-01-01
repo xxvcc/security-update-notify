@@ -1,24 +1,23 @@
 package cli
 
 import (
-	"bufio"
-
 	"errors"
 	"fmt"
-
 	"os"
 	"path/filepath"
-
 	"strings"
 	"time"
 
+	"github.com/xxvcc/security-update-notify/internal/config"
+	"github.com/xxvcc/security-update-notify/internal/delivery"
 	"github.com/xxvcc/security-update-notify/internal/feishu"
-
 	"github.com/xxvcc/security-update-notify/internal/installer"
 	"github.com/xxvcc/security-update-notify/internal/telegram"
 )
 
-func (c *installCommand) parse(args []string) (installArguments, error) {
+// The first pass reads command-line options only. The locked pass replays
+// argument order, including any --env-file, after transaction recovery.
+func (c *installCommand) parse(args []string, readFiles bool) (installArguments, error) {
 	parsed := installArguments{config: make(map[string]string)}
 	if value := os.Getenv("SECURITY_UPDATE_NOTIFY_LOCK_WAIT_SECONDS"); value != "" {
 		if seconds, valid := parseWaitLockSeconds(value); valid {
@@ -39,7 +38,7 @@ func (c *installCommand) parse(args []string) (installArguments, error) {
 		var err error
 		switch arg {
 		case "--env-file":
-			if value, err = next(); err == nil {
+			if value, err = next(); err == nil && readFiles {
 				err = c.loadInstallEnv(value, &parsed)
 			}
 		case "--notify-channels":
@@ -49,7 +48,9 @@ func (c *installCommand) parse(args []string) (installArguments, error) {
 			value, err = next()
 			parsed.config["TELEGRAM_BOT_TOKEN"] = value
 			parsed.telegramTokenFile = ""
-			fmt.Fprintln(c.console.errOut, "WARNING: --telegram-token exposes the token in the process list; prefer --telegram-token-file.")
+			if !readFiles {
+				fmt.Fprintln(c.console.errOut, "WARNING: --telegram-token exposes the token in the process list; prefer --telegram-token-file.")
+			}
 		case "--telegram-token-file":
 			value, err = next()
 			parsed.telegramTokenFile = value
@@ -84,6 +85,12 @@ func (c *installCommand) parse(args []string) (installArguments, error) {
 		case "--notify-upgrade":
 			value, err = next()
 			parsed.config["NOTIFY_UPGRADE"] = value
+		case "--notify-recovery":
+			value, err = next()
+			parsed.config["NOTIFY_RECOVERY"] = value
+		case "--summary-days":
+			value, err = next()
+			parsed.config["SUMMARY_DAYS"] = value
 		case "--dedup-mode":
 			value, err = next()
 			parsed.config["DEDUP_MODE"] = value
@@ -143,31 +150,7 @@ func (c *installCommand) parse(args []string) (installArguments, error) {
 }
 
 func normalizeCLIChannels(raw string) (string, error) {
-	raw = strings.ToLower(strings.Join(strings.Fields(raw), ""))
-	if raw == "" {
-		return "", errors.New("receiving platforms cannot be empty")
-	}
-	hasTelegram, hasFeishu := false, false
-	for _, item := range strings.Split(raw, ",") {
-		switch item {
-		case "telegram":
-			hasTelegram = true
-		case "feishu":
-			hasFeishu = true
-		default:
-			return "", fmt.Errorf("invalid receiving platform: %q", item)
-		}
-	}
-	if hasTelegram && hasFeishu {
-		return "telegram,feishu", nil
-	}
-	if hasTelegram {
-		return "telegram", nil
-	}
-	if hasFeishu {
-		return "feishu", nil
-	}
-	return "", errors.New("receiving platform normalization produced no supported platform")
+	return delivery.NormalizeSelection(raw)
 }
 
 func selectedCLIChannel(channels, channel string) bool {
@@ -226,70 +209,11 @@ func (c *installCommand) loadInstallEnv(name string, parsed *installArguments) e
 	if !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > 1<<20 {
 		return fmt.Errorf("env file must be a regular non-symlink file no larger than 1 MiB: %s", name)
 	}
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	for scanner.Scan() {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if line == "" || strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		line = strings.TrimPrefix(line, "export ")
-		key, value, ok := strings.Cut(line, "=")
-		if !ok {
-			return fmt.Errorf("invalid env line without '='")
-		}
-		key = dropInstallSpace(key)
-		if key == "" {
-			return fmt.Errorf("invalid empty env key")
-		}
-		value = strings.Trim(value, installSpace)
-		if !strings.HasPrefix(value, `"`) && !strings.HasPrefix(value, "'") {
-			value = stripInstallInlineComment(value)
-			value = strings.TrimRight(value, installSpace)
-		}
-		if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
-			value = value[1 : len(value)-1]
-		}
-		if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
-			value = value[1 : len(value)-1]
-		}
-		if err := applyInstallEnv(key, value, parsed); err != nil {
-			return err
-		}
-	}
-	return scanner.Err()
-}
-
-const installSpace = " \t\n\v\f\r"
-
-func dropInstallSpace(value string) string {
-	return strings.Map(func(r rune) rune {
-		if strings.ContainsRune(installSpace, r) {
-			return -1
-		}
-		return r
-	}, value)
-}
-
-func stripInstallInlineComment(value string) string {
-	for index := 0; index+1 < len(value); index++ {
-		if strings.IndexByte(installSpace, value[index]) >= 0 && value[index+1] == '#' {
-			return value[:index]
-		}
-	}
-	return value
+	return config.ScanEnv(file, func(key, value string) error { return applyInstallEnv(key, value, parsed) })
 }
 
 func applyInstallEnv(key, value string, parsed *installArguments) error {
-	configKey := map[string]bool{
-		"CONFIG_VERSION": true, "NOTIFY_CHANNELS": true, "TELEGRAM_BOT_TOKEN": true, "TELEGRAM_CHAT_ID": true,
-		"FEISHU_APP_ID": true, "FEISHU_RECEIVE_ID": true, "HOST_LABEL": true, "PUBLIC_IP": true,
-		"INCLUDE_PUBLIC_IP": true, "NOTIFY_OK": true, "NOTIFY_UPGRADE": true, "DEDUP_MODE": true,
-		"DEDUP_INTERVAL_DAYS": true, "NOTIFY_LANG": true, "BACKEND": true, "CHECK_UPDATE_HEALTH": true,
-		"STALE_UPDATE_DAYS": true, "CHECK_EOL": true, "PENDING_ALERT_DAYS": true,
-		"RESTART_ALERT_DAYS": true, "CHECK_SELF_UPDATE": true, "SELF_UPDATE_CHECK_DAYS": true,
-	}
-	if configKey[key] {
+	if config.IsKey(key) {
 		parsed.config[key] = value
 		return nil
 	}

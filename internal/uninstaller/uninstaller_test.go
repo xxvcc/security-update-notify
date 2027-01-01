@@ -453,13 +453,19 @@ func TestPurgeRestoresFixedAPTBackupAndRemovesSensitiveData(t *testing.T) {
 }
 
 func TestPurgeRestorePreservesFileMetadataAndXattrs(t *testing.T) {
+	// Whole-second files must still exercise owner, mode, time and xattrs
+	// on filesystems or emulators without sub-second stat precision.
+	t.Run("seconds", func(t *testing.T) { checkRestoreMetadata(t, time.Unix(1_700_000_000, 0)) })
+	t.Run("nanoseconds", func(t *testing.T) { checkRestoreMetadata(t, time.Unix(1_700_000_000, 123_456_789)) })
+}
+
+func checkRestoreMetadata(t *testing.T, wantMtime time.Time) {
 	root := t.TempDir()
 	writeFixture(t, root, aptPeriodicLogical, "managed")
 	fixed := writeFixture(t, root, aptStableLogical, "vendor baseline")
 	if err := os.Chmod(fixed, 0o641); err != nil {
 		t.Fatal(err)
 	}
-	wantMtime := time.Unix(1_700_000_000, 123_456_789)
 	if err := os.Chtimes(fixed, wantMtime, wantMtime); err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +485,10 @@ func TestPurgeRestorePreservesFileMetadataAndXattrs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !wantInfo.ModTime().Equal(wantMtime) {
-		t.Skipf("filesystem does not preserve nanosecond mtimes: got %s want %s", wantInfo.ModTime(), wantMtime)
+		if wantMtime.Nanosecond() != 0 && wantInfo.ModTime().Unix() == wantMtime.Unix() {
+			t.Skipf("nanosecond mtimes unavailable: got %s want %s", wantInfo.ModTime(), wantMtime)
+		}
+		t.Fatalf("fixture mtime = %s, want %s", wantInfo.ModTime(), wantMtime)
 	}
 
 	if _, err := restoreAPT(root); err != nil {
@@ -640,8 +649,8 @@ func TestPurgeRestoresOldestProjectDNFBackupForLegacyCompatibility(t *testing.T)
 	if report.RestoredDNFFrom != "/etc/dnf/automatic.conf.security-update-notify.bak.20260725000000" {
 		t.Fatalf("RestoredDNFFrom = %q", report.RestoredDNFFrom)
 	}
-	if report.UsedLegacyDNFBackup {
-		t.Fatal("UsedLegacyDNFBackup = true, want false")
+	if !report.UsedLegacyDNFBackup {
+		t.Fatal("restoration from a legacy SUN timestamp backup was not reported")
 	}
 	assertContent(t, root, "/etc/dnf/automatic.conf", "old")
 	assertMissing(t, root, "/etc/dnf/automatic.conf.security-update-notify.bak.20260725000000")
@@ -1976,7 +1985,7 @@ func TestUninstallCountsTruncatedDaemonReloadAsSystemctlFailure(t *testing.T) {
 	}
 }
 
-func TestPurgeFallsBackToNewestLegacyDNFBackupWithoutDeletingIt(t *testing.T) {
+func TestPurgeIgnoresUnattributedDNFBackups(t *testing.T) {
 	root := t.TempDir()
 	old := writeFixture(t, root, "/etc/dnf/automatic.conf.bak.1", "old")
 	newer := writeFixture(t, root, "/etc/dnf/automatic.conf.bak.2", "newest")
@@ -1987,10 +1996,10 @@ func TestPurgeFallsBackToNewestLegacyDNFBackupWithoutDeletingIt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Uninstall(purge) error = %v", err)
 	}
-	if !report.UsedLegacyDNFBackup || report.RestoredDNFFrom != "/etc/dnf/automatic.conf.bak.2" {
+	if report.UsedLegacyDNFBackup || report.RestoredDNFFrom != "" {
 		t.Fatalf("legacy report = %#v", report)
 	}
-	assertContent(t, root, "/etc/dnf/automatic.conf", "newest")
+	assertMissing(t, root, "/etc/dnf/automatic.conf")
 	assertContent(t, root, "/etc/dnf/automatic.conf.bak.1", "old")
 	assertContent(t, root, "/etc/dnf/automatic.conf.bak.2", "newest")
 }

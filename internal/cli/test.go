@@ -3,15 +3,32 @@ package cli
 import (
 	"fmt"
 	"os"
+	"time"
+
+	"github.com/xxvcc/security-update-notify/internal/config"
+	"github.com/xxvcc/security-update-notify/internal/i18n"
+	"github.com/xxvcc/security-update-notify/internal/run"
 )
 
-// testMode owns diagnostics and explicit notification tests. A plain test runs doctor; explicit message tests
-// run only after doctor succeeds and wait for the runtime lock.
-func testMode(ver string, args []string) int {
+// testMode holds one mandatory lock across the full diagnostic workflow
+// or an isolated channel test. Neither path can silently skip a busy lock.
+func testMode(ver string, args []string, systemdQuery run.SystemdQuery) int {
 	var sendOK, simulateReboot, noDedupe bool
+	var channel string
 	lang := ""
+	wait := 60 * time.Second
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
+		case "--channel":
+			value, ok := takeValue(args, &i)
+			if !ok {
+				return 2
+			}
+			if channel != "" || (value != "telegram" && value != "feishu") {
+				fmt.Fprintln(os.Stderr, "Select one --channel (telegram or feishu)")
+				return 2
+			}
+			channel = value
 		case "--send-test":
 			sendOK = true
 		case "--simulate-reboot":
@@ -20,6 +37,17 @@ func testMode(ver string, args []string) int {
 			noDedupe = true
 		case "--verbose":
 			// Kept as a compatibility no-op. Go diagnostics never print secrets and currently do not mask IDs.
+		case "--wait-lock":
+			value, ok := takeValue(args, &i)
+			if !ok {
+				return 2
+			}
+			seconds, valid := parseWaitLockSeconds(value)
+			if !valid {
+				fmt.Fprintln(os.Stderr, "Invalid --wait-lock (expected 0..3600 seconds)")
+				return 2
+			}
+			wait = time.Duration(seconds) * time.Second
 		case "--lang":
 			value, ok := takeValue(args, &i)
 			if !ok {
@@ -31,45 +59,60 @@ func testMode(ver string, args []string) int {
 			}
 			lang = value
 		case "-h", "--help":
-			fmt.Fprintln(os.Stderr, "Usage: security-update-notify test [--send-test] [--simulate-reboot] [--no-dedupe] [--verbose] [--lang zh|en]")
+			fmt.Fprintln(os.Stderr, "Usage: security-update-notify test [--send-test] [--simulate-reboot] [--no-dedupe] [--verbose] [--wait-lock SECONDS] [--lang zh|en]")
+			fmt.Fprintln(os.Stderr, "       security-update-notify test --channel telegram|feishu [--wait-lock SECONDS] [--lang zh|en]")
 			return 0
 		default:
 			fmt.Fprintf(os.Stderr, "Unknown test argument: %s\n", safeCLIText(args[i]))
 			return 2
 		}
 	}
+	if channel != "" && (sendOK || simulateReboot || noDedupe) {
+		fmt.Fprintln(os.Stderr, "--channel sends a separate test and cannot be combined with --send-test, --simulate-reboot or --no-dedupe")
+		return 2
+	}
 	if noDedupe && !sendOK && !simulateReboot {
 		fmt.Fprintln(os.Stderr, "test --no-dedupe requires --send-test or --simulate-reboot")
 		return 2
 	}
 
-	doctorArgs := []string{"--doctor"}
-	if lang != "" {
-		doctorArgs = append(doctorArgs, "--lang", lang)
+	release, acquired, exitCode := run.AcquireExecutionLock(true, wait)
+	if !acquired {
+		return exitCode
 	}
-	if rc := runMode(ver, doctorArgs); rc != 0 {
+	defer release()
+	path := envFile()
+	cfg, err := config.Load(path)
+	if err != nil {
+		if channel != "" {
+			fmt.Fprintln(os.Stderr, i18n.Display(lang, "").Pick("无法读取通知配置。", "Cannot read notification configuration."))
+			return 2
+		}
+		fmt.Fprintln(os.Stderr, safeCLIText(err.Error()))
+		return 2
+	}
+	displayLang := i18n.Display(lang, cfg.Get("NOTIFY_LANG"))
+	if channel != "" {
+		return run.ChannelTest(cfg, channel, displayLang)
+	}
+	if rc := run.Doctor(cfg, run.DoctorOpts{
+		Version: ver, Lang: displayLang, EnvPath: path, Systemd: systemdQuery,
+	}); rc != 0 {
 		return rc
 	}
-	if !sendOK && !simulateReboot {
-		return 0
-	}
-
-	common := []string{"--wait-lock", "60"}
-	if noDedupe {
-		common = append(common, "--no-dedupe")
-	}
-	if lang != "" {
-		common = append(common, "--lang", lang)
+	flags := run.DryRunFlags{
+		Flags:    run.Flags{Version: ver, Lang: lang, NoDedupe: noDedupe},
+		LockHeld: true,
 	}
 	if sendOK {
-		if rc := runMode(ver, append([]string{"--test-ok"}, common...)); rc != 0 {
+		flags.TestOK = true
+		if rc := run.Execute(cfg, flags); rc != 0 {
 			return rc
 		}
 	}
 	if simulateReboot {
-		if rc := runMode(ver, append([]string{"--test-reboot"}, common...)); rc != 0 {
-			return rc
-		}
+		flags.TestOK, flags.TestReboot = false, true
+		return run.Execute(cfg, flags)
 	}
 	return 0
 }

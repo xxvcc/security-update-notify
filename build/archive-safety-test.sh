@@ -214,12 +214,14 @@ if grep -Eq -- '^--retry-(all-errors|connrefused)$' "$TMP/curl-basic.args"; then
   exit 1
 fi
 
-printf '%s\n' '{"version":"9.9.9","tag":"v9.9.9","base_url":"https://mirror.example/releases/v9.9.9"}' |
-  "$TMP/latest-limit-harness.sh" mirror >"$TMP/latest-mirror.out"
-[[ "$(cat "$TMP/latest-mirror.out")" == 9.9.9 ]]
-printf '%s\n' '{"tag_name":"v9.9.9"}' |
-  "$TMP/latest-limit-harness.sh" github >"$TMP/latest-github.out"
-[[ "$(cat "$TMP/latest-github.out")" == 9.9.9 ]]
+for version in 9.9.9 9.9.9.1 9.9.9-rc.1 9.9.9-alpha-1 9.9.9-0; do
+  printf '{"version":"%s","tag":"v%s","base_url":"https://mirror.example/releases/v%s"}\n' "$version" "$version" "$version" |
+    "$TMP/latest-limit-harness.sh" mirror >"$TMP/latest-mirror.out"
+  [[ "$(cat "$TMP/latest-mirror.out")" == "$version" ]]
+  printf '{"tag_name":"v%s"}\n' "$version" |
+    "$TMP/latest-limit-harness.sh" github >"$TMP/latest-github.out"
+  [[ "$(cat "$TMP/latest-github.out")" == "$version" ]]
+done
 for source in mirror github; do
   if python3 -I -c 'import sys; sys.stdout.buffer.write(b"x" * 257)' |
       "$TMP/latest-limit-harness.sh" "$source" >"$TMP/latest-$source-oversized.out" 2>&1; then

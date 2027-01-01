@@ -182,3 +182,61 @@ func TestExecuteRecoverySurvivesFailedOKAndDoesNotRepeatSuccessfulOK(t *testing.
 		t.Fatalf("failed OK lost recovery: %d,%d want 4,3", f.telegram.Load(), f.feishu.Load())
 	}
 }
+
+func TestUnknownObservationSuppressesNormalNotification(t *testing.T) {
+	f := newRecoveryFixture(t, true)
+	if rc := Execute(f.cfg, DryRunFlags{}); rc != 0 {
+		t.Fatal(rc)
+	}
+	before, _ := channelStore("telegram").ReadLast()
+	t.Setenv("SUN_RECOVERY_REBOOT", "0")
+	t.Setenv("SUN_RECOVERY_QUERY_FAIL", "1")
+	in := Collect(f.cfg, Flags{})
+	if in.RecoveryKnown || Assemble(in).Send {
+		t.Fatal("unconfirmed state requested an all-clear")
+	}
+	if rc := Execute(f.cfg, DryRunFlags{}); rc != 0 {
+		t.Fatal(rc)
+	}
+	after, _ := channelStore("telegram").ReadLast()
+	t.Setenv("SUN_RECOVERY_REBOOT", "1")
+	t.Setenv("SUN_RECOVERY_QUERY_FAIL", "0")
+	if rc := Execute(f.cfg, DryRunFlags{}); rc != 0 {
+		t.Fatal(rc)
+	}
+	if before == "" || before != after || f.telegram.Load() != 1 || f.feishu.Load() != 1 {
+		t.Fatalf("unknown results changed the episode or sent a message: tg=%d fs=%d", f.telegram.Load(), f.feishu.Load())
+	}
+}
+
+func TestExplicitTestsNeverConsumeProductionDeliveryState(t *testing.T) {
+	for _, flags := range []Flags{{TestOK: true, NoDedupe: true}, {TestReboot: true, NoDedupe: true}} {
+		f := newRecoveryFixture(t, false)
+		run := func(opts Flags) {
+			t.Helper()
+			if rc := Execute(f.cfg, DryRunFlags{Flags: opts}); rc != 0 {
+				t.Fatal(rc)
+			}
+		}
+		run(Flags{})
+		before, sent := channelStore("telegram").ReadLast()
+		store := channelStore("feishu")
+		if err := os.WriteFile(store.TargetPendingFile, []byte("pending\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SUN_RECOVERY_REBOOT", "0")
+		run(flags)
+		if b, err := os.ReadFile(store.TargetPendingFile); err != nil || string(b) != "pending\n" {
+			t.Fatalf("test consumed production target marker: %v", err)
+		}
+		after, stamp := channelStore("telegram").ReadLast()
+		if before == "" || before != after || sent != stamp {
+			t.Fatal("test changed production dedup state")
+		}
+		t.Setenv("SUN_RECOVERY_REBOOT", "1")
+		run(Flags{})
+		if f.telegram.Load() != 2 || f.feishu.Load() != 3 {
+			t.Fatalf("changed live episode: tg=%d fs=%d", f.telegram.Load(), f.feishu.Load())
+		}
+	}
+}

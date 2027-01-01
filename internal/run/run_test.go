@@ -11,7 +11,7 @@ import (
 )
 
 // TestAssembleMatchesGolden 是全链路 make-or-break 证明：重建每个受控场景的“已采集输入”，经 Assemble
-// 组合，产出的 alert_hash 与正文都必须逐字节等于真 Bash 运行时的 golden。这一条覆盖
+// 组合，产出的 alert_hash 与正文都必须逐字节等于相应的 golden。这一条覆盖
 // parse→derive→compose→frame→hash 与 parse→derive→compose→render 整条链。
 func TestAssembleMatchesGolden(t *testing.T) {
 	want, err := golden.ByName()
@@ -53,6 +53,7 @@ func TestAssembleMatchesGolden(t *testing.T) {
 	// OK 路径（--test-ok -> SendOK，公网 IP）。
 	ok := withRestart(base("dnf", i18n.ZH), okDNF)
 	ok.SendOK = true
+	ok.RecoveryKnown = true
 	ok.IncludePublicIP = true
 	ok.PublicIP = "203.0.113.10"
 	scenarios["dnf-ok-pubip-zh"] = ok
@@ -62,6 +63,7 @@ func TestAssembleMatchesGolden(t *testing.T) {
 	}
 	for name, in := range scenarios {
 		v := want[name]
+		in.Test = name == "apt-test-reboot-zh" || name == "apt-test-reboot-en" || name == "dnf-test-reboot-zh" || name == "dnf-test-reboot-en"
 		out := Assemble(in)
 		if got := out.Hash(); got != v.Hash {
 			t.Errorf("%s: hash=%s want %s", name, got, v.Hash)

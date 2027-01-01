@@ -70,6 +70,22 @@ func ParseDNF4CheckUpgrades(output string) ([]DNF5Upgrade, error) {
 // BlockedDNF4 compares versionlock-aware candidates with unrestricted security
 // advisories. EVR coverage avoids flagging a newer eligible build as blocked.
 func BlockedDNF4(advisoryOutput, restrictedOutput, unrestrictedOutput string) ([]string, error) {
+	advisories, err := parseDNF4Advisories(advisoryOutput)
+	if err != nil {
+		return nil, err
+	}
+	restricted, err := ParseDNF4CheckUpgrades(restrictedOutput)
+	if err != nil {
+		return nil, err
+	}
+	unrestricted, err := ParseDNF4CheckUpgrades(unrestrictedOutput)
+	if err != nil {
+		return nil, err
+	}
+	return blockedDNF4Candidates(advisories, restricted, unrestricted)
+}
+
+func parseDNF4Advisories(advisoryOutput string) ([]DNF5Advisory, error) {
 	var advisories []DNF5Advisory
 	for number, line := range splitLines(advisoryOutput) {
 		fields := strings.Fields(line)
@@ -84,16 +100,24 @@ func BlockedDNF4(advisoryOutput, restrictedOutput, unrestrictedOutput string) ([
 		default:
 			return nil, fmt.Errorf("invalid dnf4 security advisory severity on line %d", number+1)
 		}
-		advisories = append(advisories, DNF5Advisory{Name: fields[0], NEVRA: fields[2]})
+		advisories = append(advisories, DNF5Advisory{
+			Name: fields[0], Severity: strings.TrimSuffix(fields[1], "/Sec."), NEVRA: fields[2],
+		})
 	}
-	restricted, err := ParseDNF4CheckUpgrades(restrictedOutput)
+	return advisories, nil
+}
+
+// NormalizeDNF4Pending only counts packages with a transaction candidate.
+// Running kernels and locked packages can have advisories without a candidate.
+func NormalizeDNF4Pending(advisoryOutput string, candidates []DNF5Upgrade) (string, error) {
+	advisories, err := parseDNF4Advisories(advisoryOutput)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	unrestricted, err := ParseDNF4CheckUpgrades(unrestrictedOutput)
-	if err != nil {
-		return nil, err
-	}
+	return normalizeDNFPending(advisories, candidates)
+}
+
+func blockedDNF4Candidates(advisories []DNF5Advisory, restricted, unrestricted []DNF5Upgrade) ([]string, error) {
 	// DNF4's available advisories also include the running kernel, even when a
 	// fixed kernel is already installed. Only an unrestricted upgrade candidate
 	// proves that versionlock/excludes could be preventing this advisory's fix.

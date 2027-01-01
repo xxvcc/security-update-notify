@@ -1,7 +1,6 @@
 package installer
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -14,32 +13,18 @@ import (
 
 	"github.com/xxvcc/security-update-notify/internal/backend"
 	"github.com/xxvcc/security-update-notify/internal/config"
+	"github.com/xxvcc/security-update-notify/internal/delivery"
 	"github.com/xxvcc/security-update-notify/internal/filetrust"
 	"github.com/xxvcc/security-update-notify/internal/osrel"
 )
 
 var (
-	configKeyRE   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	timeRE        = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
 	nonNegativeRE = regexp.MustCompile(`^[0-9]+$`)
 	positiveRE    = regexp.MustCompile(`^[1-9][0-9]*$`)
 	telegramRE    = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
 	feishuOpenRE  = regexp.MustCompile(`^ou_[A-Za-z0-9_-]+$`)
 )
-
-var configKeys = map[string]bool{
-	"CONFIG_VERSION": true, "NOTIFY_CHANNELS": true,
-	"TELEGRAM_BOT_TOKEN": true, "TELEGRAM_CHAT_ID": true,
-	"FEISHU_APP_ID": true, "FEISHU_RECEIVE_ID": true,
-	"HOST_LABEL": true, "PUBLIC_IP": true, "INCLUDE_PUBLIC_IP": true,
-	"NOTIFY_OK": true, "NOTIFY_UPGRADE": true,
-	"DEDUP_MODE": true, "DEDUP_INTERVAL_DAYS": true,
-	"NOTIFY_LANG": true, "BACKEND": true,
-	"CHECK_UPDATE_HEALTH": true, "STALE_UPDATE_DAYS": true,
-	"CHECK_EOL": true, "PENDING_ALERT_DAYS": true,
-	"RESTART_ALERT_DAYS": true, "CHECK_SELF_UPDATE": true,
-	"SELF_UPDATE_CHECK_DAYS": true,
-}
 
 var configDefaults = map[string]string{
 	"CONFIG_VERSION":         "4",
@@ -53,7 +38,9 @@ var configDefaults = map[string]string{
 	"INCLUDE_PUBLIC_IP":      "1",
 	"NOTIFY_OK":              "0",
 	"NOTIFY_UPGRADE":         "0",
-	"DEDUP_MODE":             "daily",
+	"DEDUP_MODE":             "tiered",
+	"NOTIFY_RECOVERY":        "0",
+	"SUMMARY_DAYS":           "0",
 	"DEDUP_INTERVAL_DAYS":    "3",
 	"NOTIFY_LANG":            "zh",
 	"BACKEND":                "auto",
@@ -74,6 +61,7 @@ type installPlan struct {
 	supportTier     string
 	profile         osrel.Profile
 	existingConfig  bool
+	originalConfig  []byte
 	upgrade         bool
 	originalTargets notificationTargets
 }
@@ -96,13 +84,21 @@ func (i *Installer) prepare(ctx context.Context, options Options) (installPlan, 
 		return installPlan{}, invalid("runtime payload exceeds 256 MiB")
 	}
 
-	existing, exists, err := i.readExistingConfig()
+	originalConfig, exists, err := i.readExistingConfig()
 	if err != nil {
 		return installPlan{}, err
 	}
 	values := make(map[string]string, len(configDefaults))
 	for key, value := range configDefaults {
 		values[key] = value
+	}
+	// Older installations that omitted this setting used daily reminders.
+	if exists {
+		values["DEDUP_MODE"] = "daily"
+	}
+	existing, err := config.ReadForUpgrade(bytes.NewReader(originalConfig))
+	if err != nil {
+		return installPlan{}, failure("parse existing config", err)
 	}
 	for key, value := range existing {
 		// An existing telegram.env can hold a value the wire format cannot
@@ -115,7 +111,7 @@ func (i *Installer) prepare(ctx context.Context, options Options) (installPlan, 
 	originalTargets := notificationTargetsFor(values)
 	oldFeishuAppID := values["FEISHU_APP_ID"]
 	for key, value := range options.Config {
-		if !configKeys[key] {
+		if !config.IsKey(key) {
 			return installPlan{}, invalid("unsupported config key: %s", key)
 		}
 		values[key] = value
@@ -205,7 +201,7 @@ func (i *Installer) prepare(ctx context.Context, options Options) (installPlan, 
 	return installPlan{
 		values: values, checkTime: checkTime, osRelease: osRelease,
 		backend: backend, supportTier: tier, profile: profile, existingConfig: exists, upgrade: upgrade,
-		originalTargets: originalTargets,
+		originalConfig: originalConfig, originalTargets: originalTargets,
 	}, nil
 }
 
@@ -349,7 +345,7 @@ func normalizeAndValidateConfig(values map[string]string, allowMissingFeishuReci
 			return invalid("invalid Feishu recipient open_id")
 		}
 	}
-	for _, key := range []string{"INCLUDE_PUBLIC_IP", "NOTIFY_OK", "NOTIFY_UPGRADE", "CHECK_UPDATE_HEALTH", "CHECK_EOL", "CHECK_SELF_UPDATE"} {
+	for _, key := range []string{"INCLUDE_PUBLIC_IP", "NOTIFY_OK", "NOTIFY_UPGRADE", "NOTIFY_RECOVERY", "CHECK_UPDATE_HEALTH", "CHECK_EOL", "CHECK_SELF_UPDATE"} {
 		normalized, ok := normalizeBool(values[key])
 		if !ok {
 			return invalid("invalid %s: expected 0 or 1", key)
@@ -363,7 +359,7 @@ func normalizeAndValidateConfig(values map[string]string, allowMissingFeishuReci
 		values["DEDUP_MODE"] = "once"
 	}
 	switch values["DEDUP_MODE"] {
-	case "once", "daily":
+	case "once", "daily", "tiered":
 	case "interval":
 		if !validDayCount(values["DEDUP_INTERVAL_DAYS"], false) {
 			return invalid("invalid dedup interval days")
@@ -371,7 +367,7 @@ func normalizeAndValidateConfig(values map[string]string, allowMissingFeishuReci
 	default:
 		return invalid("invalid dedup mode: %s", values["DEDUP_MODE"])
 	}
-	for _, key := range []string{"STALE_UPDATE_DAYS", "PENDING_ALERT_DAYS", "RESTART_ALERT_DAYS"} {
+	for _, key := range []string{"SUMMARY_DAYS", "STALE_UPDATE_DAYS", "PENDING_ALERT_DAYS", "RESTART_ALERT_DAYS"} {
 		if !validDayCount(values[key], true) {
 			return invalid("invalid %s: expected a non-negative integer", key)
 		}
@@ -397,37 +393,11 @@ func validDayCount(value string, allowZero bool) bool {
 }
 
 func normalizeChannels(raw string) (string, error) {
-	cleaned := strings.ToLower(strings.Map(func(r rune) rune {
-		if strings.ContainsRune(" \t\n\v\f\r", r) {
-			return -1
-		}
-		return r
-	}, raw))
-	// Split never yields zero items, so without this guard an empty value reaches the loop as a
-	// single empty item and reports "invalid receiving platform:" naming nothing.
-	if cleaned == "" {
-		return "", invalid("receiving platforms cannot be empty")
+	v, err := delivery.NormalizeSelection(raw)
+	if err != nil {
+		return "", invalid("%s", err)
 	}
-	hasTelegram, hasFeishu := false, false
-	for _, item := range strings.Split(cleaned, ",") {
-		switch item {
-		case "telegram":
-			hasTelegram = true
-		case "feishu":
-			hasFeishu = true
-		default:
-			return "", invalid("invalid receiving platform: %q", item)
-		}
-	}
-	switch {
-	case hasTelegram && hasFeishu:
-		return "telegram,feishu", nil
-	case hasTelegram:
-		return "telegram", nil
-	default:
-		// A non-empty value whose every item was accepted must have set at least one flag.
-		return "feishu", nil
-	}
+	return v, nil
 }
 
 func channelSelected(channels, channel string) bool {
@@ -457,7 +427,7 @@ func applyPreparedConfig(plan *installPlan, prepared *Prepared) error {
 		updated[key] = value
 	}
 	for key := range prepared.Config {
-		if !configKeys[key] {
+		if !config.IsKey(key) {
 			return invalid("preflight added unsupported config key: %s", key)
 		}
 	}
@@ -494,10 +464,20 @@ func validateSecret(secret []byte) error {
 	return nil
 }
 
-func (i *Installer) readExistingConfig() (map[string]string, bool, error) {
+func (plan installPlan) checkExistingConfig(current []byte, exists bool, err error) error {
+	if err != nil {
+		return err
+	}
+	if exists != plan.existingConfig || !bytes.Equal(current, plan.originalConfig) {
+		return failure("verify existing config", errors.New("configuration changed during preparation, retry with the latest settings"))
+	}
+	return nil
+}
+
+func (i *Installer) readExistingConfig() ([]byte, bool, error) {
 	info, err := i.fs.Lstat(ConfigPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		return map[string]string{}, false, nil
+		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, failure("inspect existing config", err)
@@ -518,64 +498,7 @@ func (i *Installer) readExistingConfig() (map[string]string, bool, error) {
 	if len(data) > 4<<20 {
 		return nil, false, failure("read existing config", errors.New("config exceeds 4 MiB"))
 	}
-	values, err := parseInstallerConfig(data)
-	if err != nil {
-		return nil, false, failure("parse existing config", err)
-	}
-	return values, true, nil
-}
-
-// parseInstallerConfig implements the forward-compatible upgrade read contract:
-// malformed and unknown lines are ignored, while recognized values are kept.
-func parseInstallerConfig(data []byte) (map[string]string, error) {
-	values := make(map[string]string)
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if line == "" || strings.HasPrefix(strings.TrimLeft(line, " \t\n\v\f\r"), "#") {
-			continue
-		}
-		line = strings.TrimPrefix(line, "export ")
-		key, value, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		key = strings.Map(func(r rune) rune {
-			if strings.ContainsRune(" \t\n\v\f\r", r) {
-				return -1
-			}
-			return r
-		}, key)
-		if !configKeyRE.MatchString(key) || !configKeys[key] {
-			continue
-		}
-		values[key] = parseInstallerValue(value)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	return values, nil
-}
-
-func parseInstallerValue(value string) string {
-	space := " \t\n\v\f\r"
-	value = strings.Trim(value, space)
-	if !strings.HasPrefix(value, `"`) && !strings.HasPrefix(value, "'") {
-		for index := 0; index+1 < len(value); index++ {
-			if strings.ContainsRune(space, rune(value[index])) && value[index+1] == '#' {
-				value = strings.TrimRight(value[:index], space)
-				break
-			}
-		}
-	}
-	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
-		value = value[1 : len(value)-1]
-	}
-	if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
-		value = value[1 : len(value)-1]
-	}
-	return value
+	return data, true, nil
 }
 
 func (i *Installer) readExistingCheckTime() (string, error) {

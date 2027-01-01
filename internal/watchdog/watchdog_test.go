@@ -314,3 +314,16 @@ func hasIssueCode(issues []Issue, code string) bool {
 	}
 	return false
 }
+
+func TestBlockedAPTPreservesExplicitArchitecture(t *testing.T) {
+	amd64 := "Inst libexample:amd64 [1] (2 Debian-Security:stable-security [amd64])\n"
+	i386 := "Inst libexample:i386 [1] (2 Debian-Security:stable-security [i386])\n"
+	regular, _ := CollectAPTPending(amd64)
+	all, _ := CollectAPTPending(amd64 + i386)
+	if got := strings.Join(BlockedAPT(regular, all, "libexample:i386\n"), ","); got != "libexample:i386" {
+		t.Fatalf("blocked=%q", got)
+	}
+	if got := BlockedAPT(regular, all, "libexample:amd64\n"); len(got) != 0 {
+		t.Fatalf("wrong architecture: %v", got)
+	}
+}

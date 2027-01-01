@@ -118,7 +118,7 @@ func (m *menuCommand) run() int {
 			m.draw()
 			draw = false
 		}
-		fmt.Fprint(m.errOut, m.pick("请选择 [0-9]（回车重新显示菜单）: ", "Select [0-9] (Enter redraws the menu): "))
+		fmt.Fprint(m.errOut, m.pick("按 S 查看状态。请选择 [0-9]（回车重新显示菜单）: ", "S for status. Select [0-9] (Enter redraws the menu): "))
 		choice, state := m.readLine()
 		switch state {
 		case menuReadRetry:
@@ -150,6 +150,7 @@ func (m *menuCommand) run() int {
 func (m *menuCommand) draw() {
 	fmt.Fprintf(m.out, "\nsecurity-update-notify %s\n\n", safeCLIText(m.version))
 	m.say(m.out, "检查", "Checks")
+	m.say(m.out, "  S) 本机状态和最近检查（只读）", "  S) Local status and last check (read-only)")
 	m.say(m.out, "  1) 预览本次检查（不发送、不写状态）", "  1) Preview this check (no delivery or state writes)")
 	m.say(m.out, "  2) 立即检查（可能发送通知）", "  2) Run a check now (may send notifications)")
 	m.say(m.out, "  3) 系统诊断", "  3) Run system doctor")
@@ -169,6 +170,8 @@ func (m *menuCommand) draw() {
 func (m *menuCommand) runChoice(choice string) menuActionResult {
 	lang := string(m.lang)
 	switch choice {
+	case "S", "s":
+		return m.runAction([]string{"status", "--lang", lang}, false)
 	case "1":
 		return m.runAction([]string{"run", "--dry-run", "--lang", lang}, false)
 	case "2":
@@ -215,9 +218,11 @@ func (m *menuCommand) testNotifications() menuActionResult {
 	m.say(m.out, "\n测试通知", "\nTest notifications")
 	m.say(m.out, "  1) 发送普通测试消息", "  1) Send a normal test message")
 	m.say(m.out, "  2) 发送模拟重启提醒（不会重启主机）", "  2) Send a simulated reboot alert (does not reboot the host)")
+	m.say(m.out, "  3) 仅测试 Telegram（跳过系统诊断）", "  3) Telegram only (skip system doctor)")
+	m.say(m.out, "  4) 仅测试飞书（跳过系统诊断）", "  4) Feishu only (skip system doctor)")
 	m.say(m.out, "  0) 返回", "  0) Back")
 	for {
-		fmt.Fprint(m.errOut, m.pick("请选择 [0-2]: ", "Select [0-2]: "))
+		fmt.Fprint(m.errOut, m.pick("请选择 [0-4]: ", "Select [0-4]: "))
 		choice, state := m.readLine()
 		if state == menuReadRetry {
 			continue
@@ -228,12 +233,16 @@ func (m *menuCommand) testNotifications() menuActionResult {
 		if choice == "" || choice == "0" {
 			return menuActionResult{}
 		}
-		flag := ""
+		var args []string
 		switch choice {
 		case "1":
-			flag = "--send-test"
+			args = []string{"test", "--send-test", "--no-dedupe"}
 		case "2":
-			flag = "--simulate-reboot"
+			args = []string{"test", "--simulate-reboot", "--no-dedupe"}
+		case "3":
+			args = []string{"test", "--channel", "telegram"}
+		case "4":
+			args = []string{"test", "--channel", "feishu"}
 		default:
 			m.say(m.errOut, "无效选择。", "Invalid choice.")
 			continue
@@ -247,7 +256,7 @@ func (m *menuCommand) testNotifications() menuActionResult {
 		if confirmed != menuPromptConfirmed {
 			return menuActionResult{}
 		}
-		return m.runAction([]string{"test", flag, "--no-dedupe", "--lang", string(m.lang)}, false)
+		return m.runAction(append(args, "--lang", string(m.lang)), false)
 	}
 }
 

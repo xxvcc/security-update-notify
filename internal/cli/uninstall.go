@@ -64,12 +64,12 @@ func uninstallModeWithReader(args []string, reader *bufio.Reader) int {
 			"Restored the APT automatic-update configuration from "+report.RestoredAPTFrom+".")
 	}
 	if report.RestoredDNFFrom != "" {
-		cliSay(os.Stdout, lang, "已从 "+report.RestoredDNFFrom+" 恢复 DNF 自动更新配置。",
-			"Restored the DNF automatic-update configuration from "+report.RestoredDNFFrom+".")
+		cliSay(os.Stdout, lang, "已从 "+report.RestoredDNFFrom+" 恢复 DNF 自动更新配置。发行版定时器保持不变，请核对当前定时器和恢复后的策略能否自动安装补丁。",
+			"Restored the DNF automatic-update configuration from "+report.RestoredDNFFrom+". Distribution timers are unchanged. Check that the active timer and restored policy still install updates.")
 	}
 	if report.UsedLegacyDNFBackup {
-		cliSay(os.Stderr, lang, "警告：使用旧版 DNF 备份命名恢复；该备份已保留。",
-			"WARNING: restored a legacy-named DNF backup; the backup was preserved.")
+		cliSay(os.Stderr, lang, "使用旧版 SUN 的专用时间戳备份恢复了 DNF 配置。",
+			"Restored the DNF configuration from a legacy SUN timestamped backup.")
 	}
 	if report.SystemctlFailureCount > 0 {
 		cliSay(os.Stderr, lang, "警告：systemd 清理命令失败，但文件和凭据清理已继续。",

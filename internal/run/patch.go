@@ -17,6 +17,7 @@ import (
 	"github.com/xxvcc/security-update-notify/internal/backend"
 	"github.com/xxvcc/security-update-notify/internal/config"
 	"github.com/xxvcc/security-update-notify/internal/dist"
+	"github.com/xxvcc/security-update-notify/internal/dnfconfig"
 	"github.com/xxvcc/security-update-notify/internal/httpx"
 	"github.com/xxvcc/security-update-notify/internal/statefile"
 	"github.com/xxvcc/security-update-notify/internal/sysexec"
@@ -27,7 +28,7 @@ import (
 
 const (
 	patchCommandTimeout     = 60 * time.Second
-	maxAutomaticConfigBytes = 1 << 20
+	maxAutomaticConfigBytes = dnfconfig.MaxAutomaticConfigBytes
 	// Ubuntu 22.04's ordinary InRelease is already larger than 256 KiB.
 	// Keep the complete-file check bounded while allowing distribution indexes
 	// to grow; parsing only a prefix could miss a trailing Valid-Until field.
@@ -64,7 +65,7 @@ func collectPatchWatchdog(cfg *config.Config, be string, restart backend.Restart
 	if err != nil {
 		issues = append(issues, stateIssue())
 	}
-	serviceAge, err := trackedAgeDays(store, "service-restart.first_seen", observationFor(restart.RestartAttention, restart.ProbeIssue == ""), now, opts.PersistState)
+	serviceAge, err := trackedAgeDays(store, "service-restart.first_seen", observationFor(restart.ServiceRestart(), restart.ProbeIssue == ""), now, opts.PersistState)
 	if err != nil {
 		issues = append(issues, stateIssue())
 	}
@@ -146,9 +147,11 @@ func collectAPTPackageFactsObserved(healthEnabled bool, now time.Time, stale int
 	if dpkgAudit.Code != 0 || commandOutputIncomplete(dpkgAudit) || strings.TrimSpace(dpkgAudit.Stdout+dpkgAudit.Stderr) != "" {
 		issues = append(issues, watchdog.Issue{Code: "dpkg-audit", ZH: "dpkg 报告未完成或损坏的软件包状态，请运行 dpkg --audit", EN: "dpkg reports incomplete or broken package state; run dpkg --audit"})
 	}
-	aptCheck := sysexec.RunTimeout(patchCommandTimeout, "apt-get", "check", "-qq")
+	// Plain check takes dpkg's frontend lock. Simulation still reports
+	// broken dependencies without contending with unattended upgrades.
+	aptCheck := sysexec.RunTimeout(patchCommandTimeout, "apt-get", "-s", "check", "-qq")
 	if aptCheck.Code != 0 || commandOutputIncomplete(aptCheck) {
-		issues = append(issues, watchdog.Issue{Code: "apt-check", ZH: "APT 依赖一致性检查失败，请运行 apt-get check", EN: "APT dependency consistency check failed; run apt-get check"})
+		issues = append(issues, watchdog.Issue{Code: "apt-check", ZH: "APT 依赖一致性检查失败，请运行 apt-get -s check", EN: "APT dependency consistency check failed. Run apt-get -s check."})
 	}
 	issues = append(issues, checkAPTRepositoryWithPolicy(now, stale, effectiveAPTConfig)...)
 	return pending, pendingObservation, blocked, issues
@@ -176,49 +179,48 @@ func collectDNFPackageFactsObserved(healthEnabled bool) (watchdog.Pending, state
 	}
 	regular := sysexec.RunTimeout(patchCommandTimeout, runtime.Command, runtime.advisoryArgs(false)...)
 	regularIssue, regularFailed := dnfRepositoryIssue(regular, regular.Code == 0)
-	pending := watchdog.Pending{}
-	if !regularFailed {
-		pending = watchdog.CollectPending("dnf", regular.Stdout)
-	}
-	pending.Known = !regularFailed
-	pendingObservation := observationFor(pending.Count > 0, !regularFailed)
+	var pending watchdog.Pending
 	var blocked []string
 	var issues []watchdog.Issue
-	if !healthEnabled {
-		return pending, pendingObservation, nil, nil
-	}
+	var restricted sysexec.Result
+	// DNF4 updateinfo can include the running kernel even after its fixed
+	// replacement has been installed. Count candidates, not raw advisories.
 	if regularFailed {
 		issues = append(issues, regularIssue)
+	} else {
+		restricted = sysexec.RunTimeout(patchCommandTimeout, runtime.Command, runtime.checkUpgradeArgs(false)...)
+		upgrades, issue, valid := dnf4Candidates(restricted)
+		if !valid {
+			issues = append(issues, issue, dnfBlockedQueryIssue())
+		} else if rows, err := backend.NormalizeDNF4Pending(regular.Stdout, upgrades); err != nil {
+			issues = append(issues, watchdog.Issue{Code: "dnf-advisory-output-invalid", ZH: "DNF4 安全公告不完整或与更新候选不一致", EN: "DNF4 advisories are incomplete or inconsistent with update candidates"})
+		} else {
+			pending = watchdog.CollectPending("dnf", rows)
+			pending.Known = true
+		}
+	}
+	if !healthEnabled {
+		return pending, observationFor(pending.Count > 0, pending.Known), nil, nil
 	}
 	unrestricted := sysexec.RunTimeout(patchCommandTimeout, runtime.Command, runtime.advisoryArgs(true)...)
 	if issue, failed := dnfRepositoryIssue(unrestricted, unrestricted.Code == 0); failed {
 		issues = append(issues, issue, dnfBlockedQueryIssue())
-	} else if !regularFailed {
-		restrictedCandidates := sysexec.RunTimeout(patchCommandTimeout, runtime.Command, runtime.checkUpgradeArgs(false)...)
-		unrestrictedCandidates := sysexec.RunTimeout(patchCommandTimeout, runtime.Command, runtime.checkUpgradeArgs(true)...)
-		queriesUsable := true
-		for _, result := range []sysexec.Result{restrictedCandidates, unrestrictedCandidates} {
-			if issue, failed := dnfRepositoryIssue(result, result.Code == 0 || result.Code == 100); failed {
-				issues = append(issues, issue)
-				queriesUsable = false
-				continue
-			}
-			candidates, err := backend.ParseDNF4CheckUpgrades(result.Stdout)
-			if err != nil || (result.Code == 0) != (len(candidates) == 0) {
-				queriesUsable = false
-			}
-		}
-		if queriesUsable {
-			var err error
-			blocked, err = backend.BlockedDNF4(unrestricted.Stdout, restrictedCandidates.Stdout, unrestrictedCandidates.Stdout)
-			queriesUsable = err == nil
-		}
-		if !queriesUsable {
-			issues = append(issues, dnfBlockedQueryIssue())
+		pending.Known = false
+	} else if pending.Known {
+		candidates := sysexec.RunTimeout(patchCommandTimeout, runtime.Command, runtime.checkUpgradeArgs(true)...)
+		if _, issue, valid := dnf4Candidates(candidates); !valid {
+			issues = append(issues, issue, dnfBlockedQueryIssue())
 			pending.Known = false
-			pendingObservation = observationFor(pending.Count > 0, false)
+		} else {
+			var err error
+			blocked, err = backend.BlockedDNF4(unrestricted.Stdout, restricted.Stdout, candidates.Stdout)
+			if err != nil {
+				issues = append(issues, dnfBlockedQueryIssue())
+				pending.Known = false
+			}
 		}
 	}
+	pendingObservation := observationFor(pending.Count > 0, pending.Known)
 	content, err := readBoundedFile(dnfAutomaticConfigPath(), maxAutomaticConfigBytes)
 	if err != nil {
 		issues = append(issues, watchdog.Issue{Code: "dnf-automatic-config", ZH: "无法读取 /etc/dnf/automatic.conf", EN: "Could not read /etc/dnf/automatic.conf"})
@@ -230,6 +232,17 @@ func collectDNFPackageFactsObserved(healthEnabled bool) (watchdog.Pending, state
 		issues = append(issues, watchdog.Issue{Code: "dnf-check", ZH: "DNF 软件包一致性检查失败，请运行 dnf check", EN: "DNF package consistency check failed; run dnf check"})
 	}
 	return pending, pendingObservation, blocked, issues
+}
+
+func dnf4Candidates(result sysexec.Result) ([]backend.DNF5Upgrade, watchdog.Issue, bool) {
+	if issue, failed := dnfRepositoryIssue(result, result.Code == 0 || result.Code == 100); failed {
+		return nil, issue, false
+	}
+	candidates, err := backend.ParseDNF4CheckUpgrades(result.Stdout)
+	if err != nil || (result.Code == 0) != (len(candidates) == 0) {
+		return nil, watchdog.Issue{Code: "dnf-security-transaction-invalid", ZH: "DNF4 安全更新事务输出无法解析", EN: "DNF4 security-update transaction output could not be parsed"}, false
+	}
+	return candidates, watchdog.Issue{}, true
 }
 
 func collectDNF5PackageFactsObserved(healthEnabled bool, runtime dnfRuntime) (watchdog.Pending, statefile.Observation, []string, []watchdog.Issue) {

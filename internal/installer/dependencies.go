@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"io/fs"
 
-	"strings"
-
 	"time"
 
+	"github.com/xxvcc/security-update-notify/internal/dnfconfig"
+	"github.com/xxvcc/security-update-notify/internal/dpkgstatus"
 	"github.com/xxvcc/security-update-notify/internal/watchdog"
 )
 
@@ -39,7 +39,7 @@ func (i *Installer) installDependencies(ctx context.Context, plan installPlan, c
 		result := i.runner.Run(ctx, Command{Name: profile.PackageProbe.Name, Args: args, Timeout: 30 * time.Second})
 		installed := !commandResultIncomplete(result) && result.Err == nil && result.Code == 0
 		if profile.PackageProbe.Name == "dpkg" {
-			installed = installed && dpkgStatusInstalled(result.Stdout)
+			installed = installed && dpkgstatus.Installed(string(result.Stdout))
 		}
 		if !installed {
 			missing = append(missing, pkg)
@@ -108,7 +108,11 @@ func (i *Installer) verifyBackendPolicyFile(ctx context.Context, plan installPla
 	if plan.profile.AutomaticConfig == "" {
 		return failure("verify backend readiness", errors.New("automatic-update configuration path is unavailable"))
 	}
-	data, exists, err := i.readTrustedRegularFile(plan.profile.AutomaticConfig, 4<<20)
+	limit := int64(4 << 20)
+	if plan.backend == "dnf" {
+		limit = dnfconfig.MaxAutomaticConfigBytes
+	}
+	data, exists, err := i.readTrustedRegularFile(plan.profile.AutomaticConfig, limit)
 	if err != nil {
 		return failure("verify automatic-update configuration", err)
 	}
@@ -142,13 +146,4 @@ func (i *Installer) verifyBackendPolicyFile(ctx context.Context, plan installPla
 		}
 	}
 	return nil
-}
-
-func dpkgStatusInstalled(output []byte) bool {
-	for _, line := range strings.Split(string(output), "\n") {
-		if strings.TrimSpace(line) == "Status: install ok installed" {
-			return true
-		}
-	}
-	return false
 }

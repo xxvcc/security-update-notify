@@ -579,6 +579,29 @@ EOF
   [[ -e "$fake_systemd_state/enabled/$automatic_timer" ]]
   assert_automatic_timer_symlinks
 
+  if [[ "$engine" == dnf4 ]]; then
+    # This host relies on the install variant overriding apply_updates=no.
+    # Purging the restored configuration must not turn it into a notify-only job.
+    automatic_timer=dnf-automatic-install.timer
+    automatic_timer_variants=(dnf-automatic.timer dnf-automatic-download.timer dnf-automatic-notifyonly.timer)
+    PATH="$fixture_path" systemctl disable --now dnf-automatic.timer
+    PATH="$fixture_path" systemctl enable --now "$automatic_timer"
+    printf '[commands]\nupgrade_type = default\napply_updates = no\n' >/etc/dnf/automatic.conf
+    cp /etc/dnf/automatic.conf "$legacy_vendor"
+    PATH="$fixture_path" "$SUN_INSTALL_BINARY" install \
+      --lang en --non-interactive --yes --notify-channels telegram \
+      --telegram-token-file "$token_file" --telegram-chat-id '-100123' \
+      --skip-notify-test --skip-post-install-check
+    grep -Fq 'upgrade_type = security' /etc/dnf/automatic.conf
+    assert_automatic_timer_symlinks
+    PATH="$fixture_path" "$SUN_INSTALL_BINARY" uninstall --purge-config --lang en </dev/null | tee "$OUT"
+    grep -Fq 'Distribution timers are unchanged' "$OUT"
+    assert_automatic_timer_symlinks
+    assert_same_file "$legacy_vendor" /etc/dnf/automatic.conf
+    [[ -e "$fake_systemd_state/active/$automatic_timer" ]]
+    echo "DNF4 automatic installation preserved after purge"
+  fi
+
   printf '%s %s Go install, rollback, schema-3 upgrade, and uninstall lifecycle test passed\n' \
     "$distro_id" "$distro_version"
 fi

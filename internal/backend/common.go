@@ -17,11 +17,16 @@ import (
 type RestartState struct {
 	RebootRequired   bool
 	RebootPkgs       string // sort -u 后换行连接，无末尾换行
-	RestartAttention bool
+	RestartAttention bool   // combined signal retained for the existing alert hash
+	KernelAttention  bool
+	kernelOnly       bool
 	RestartSummary   string // 通知正文用；apt=真换行原文，dnf=含字面 \n
 	RestartSignal    string // 去重 hash 用；apt=KCUR/KEXP/KSTA+SVC 成帧后 TrimRight，dnf=SVC 列表
 	ProbeIssue       string // non-empty when command execution failed and an empty result is not trustworthy
 }
+
+// ServiceRestart excludes a kernel-only needrestart signal.
+func (s RestartState) ServiceRestart() bool { return s.RestartAttention && !s.kernelOnly }
 
 // splitLines 按 \n 切分（不产生末尾空串），模拟对命令输出逐行处理。
 func splitLines(s string) []string {

@@ -208,8 +208,23 @@ func readDirectoryBody(r io.Reader) ([]byte, error) {
 }
 
 func rawJSONNonEmpty(raw json.RawMessage) bool {
-	s := strings.TrimSpace(string(raw))
-	return s != "" && s != "null" && s != "[]" && s != "{}"
+	if len(raw) == 0 {
+		return false // The field was omitted.
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return true
+	}
+	switch v := value.(type) {
+	case nil:
+		return false
+	case []any:
+		return len(v) != 0
+	case map[string]any:
+		return len(v) != 0
+	default:
+		return true // Unexpected scalar, even if it is false or an empty string.
+	}
 }
 
 // Directory names and phone hints are printed in a privileged interactive

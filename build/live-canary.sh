@@ -105,7 +105,8 @@ capture_bounded_rc() {
   printf '%s\n' "$rc"
 }
 
-apt_check=(apt-get -o DPkg::Lock::Timeout=300 check -qq)
+# Match the runtime's read-only dependency check while unattended upgrades may be running.
+apt_check=(apt-get -s check -qq)
 apt_check_before_rc="$(capture_bounded_rc "$work/apt-check.before" 330s "${apt_check[@]}")"
 dpkg_audit_before_rc="$(capture_bounded_rc "$work/dpkg-audit.before" 60s dpkg --audit)"
 dpkg_audit_before_clean=0

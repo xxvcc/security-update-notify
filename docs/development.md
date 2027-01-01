@@ -4,13 +4,17 @@
 
 本页只面向贡献者和维护者。普通安装和日常运维不需要执行这些命令。以下门禁必须在完整 Git 源码检出中运行；签名发行归档刻意不包含 `cmd/`、`internal/`、`build/` 或 workflow 源文件。
 
+运行 CI 分类测试需要 Python 3 和 PyYAML。Debian 和 Ubuntu 可使用 `python3-yaml`。
+
 ## 验证源码变更
 
 以下门禁可以在仍有未提交变更的源码目录运行：
 
 ```bash
 set -euo pipefail
-bash -n sun.sh build/*.sh
+for script in sun.sh build/*.sh; do
+  bash -n "$script"
+done
 shellcheck -s bash -S info sun.sh build/*.sh
 unformatted="$(find cmd internal -type f -name '*.go' -print0 | sort -z | xargs -0 gofmt -l)"
 test -z "$unformatted"
@@ -25,10 +29,8 @@ go test -race -covermode=atomic -coverprofile="$coverage_file" ./...
 total="$(go tool cover -func="$coverage_file" | awk '/^total:/ {sub(/%$/, "", $3); print $3}')"
 awk -v total="$total" 'BEGIN { exit !(total + 0 >= 75.0) }'
 build/archive-safety-test.sh
+python3 -I build/ci-gates-test.py
 build/reproducibility-check.sh linux amd64
-docker run --rm -e SUN_CONTAINER_TEST=1 -v "$PWD:/src:ro" debian:12 bash /src/build/compat-test.sh
-docker run --rm -e SUN_CONTAINER_TEST=1 -v "$PWD:/src:ro" debian:12 bash /src/build/rollback-test.sh
-docker run --rm -e SUN_CONTAINER_TEST=1 -v "$PWD:/src:ro" debian:12 bash /src/build/interactive-test.sh
 rm -f -- "$coverage_file"
 trap - EXIT
 ```
@@ -84,17 +86,27 @@ set -euo pipefail
 [[ -z "$(git status --porcelain=v1)" ]]
 package_commit="$(git rev-parse HEAD)"
 package_work="$(mktemp -d /tmp/security-update-notify-package.XXXXXX)"
+trap 'rm -rf -- "$package_work"' EXIT
 git clone --no-tags --depth 1 "file://$(pwd -P)" "$package_work/source"
 (
   cd "$package_work/source"
   [[ "$(git rev-parse HEAD)" == "$package_commit" ]]
   package_epoch="$(git show -s --format=%ct HEAD)"
   go run ./cmd/sun-release package --sign off \
-    --source-date-epoch "$package_epoch" --dist "$package_work/dist"
+    --source-date-epoch "$package_epoch" --dist "$package_work/source/dist"
+  [[ "$(find dist -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 2 ]]
+  (cd dist && sha256sum -c security-update-notify-*.tar.gz.sha256)
+  printf 'commit %s\n' "$package_commit"
+  sha256sum dist/security-update-notify-*.tar.gz
+  for gate in compat rollback interactive; do
+    docker run --rm -e SUN_CONTAINER_TEST=1 -v "$PWD:/src:ro" debian:12 bash "/src/build/$gate-test.sh"
+  done
 )
-(cd "$package_work/dist" && sha256sum -c security-update-notify-*.tar.gz.sha256)
-[[ "$(find "$package_work/dist" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 2 ]]
+rm -rf -- "$package_work"
+trap - EXIT
 ```
+
+这三项 Debian 容器测试需要用同一份源码构建的归档。提交后按上面的步骤构建，挂载只读的隔离克隆，并记录输出的提交号和归档 SHA-256 摘要。
 
 无签名门禁与 CI 一样，在不带发布 tag 引用的独立浅克隆中验证精确源码提交。正式带 tag 的检出仍会拒绝 `--sign off`；发布时必须执行签名发布流程。
 

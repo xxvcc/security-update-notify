@@ -263,32 +263,49 @@ func (i *Installer) quiesceAutomaticUnits(snapshots []unitSnapshot) error {
 	return errors.Join(errs...)
 }
 
-func (i *Installer) containIncompleteRollback(snapshots []unitSnapshot) error {
+func (unit unitSnapshot) policyRestoreFailed(failed map[string]bool) bool {
+	switch unit.name {
+	case "apt-daily.timer":
+		return failed[aptPeriodicPath]
+	case "apt-daily-upgrade.timer", "unattended-upgrades.service":
+		return failed[aptPeriodicPath] || failed[aptUnattendedPath] || failed[needrestartPolicyPath]
+	default:
+		return failed[dnfAutomaticPath]
+	}
+}
+
+func (i *Installer) disableAfterIncompleteRollback(name string) error {
 	var errs []error
 	for _, args := range [][]string{
-		{"disable", "--now", "security-update-notify.timer"},
-		{"disable", "--runtime", "security-update-notify.timer"},
+		{"disable", "--now", name},
+		{"disable", "--runtime", name},
 	} {
-		if err := i.requiredCommand("disable project timer after incomplete rollback", Command{
+		if err := i.requiredCommand("disable "+name+" after incomplete rollback", Command{
 			Name: "systemctl", Args: args, Timeout: 30 * time.Second,
 		}); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	for _, snapshot := range snapshots {
+	return errors.Join(errs...)
+}
+
+func (i *Installer) containIncompleteRollback(blocked []unitSnapshot) error {
+	var errs []error
+	if err := i.disableAfterIncompleteRollback("security-update-notify.timer"); err != nil {
+		errs = append(errs, err)
+	}
+	var affected []string
+	for _, snapshot := range blocked {
 		if snapshot.enablement == "not-found" {
 			continue
 		}
-		for _, args := range [][]string{
-			{"disable", "--now", snapshot.name},
-			{"disable", "--runtime", snapshot.name},
-		} {
-			if err := i.requiredCommand("disable automatic-update unit after incomplete rollback: "+snapshot.name, Command{
-				Name: "systemctl", Args: args, Timeout: 30 * time.Second,
-			}); err != nil {
-				errs = append(errs, err)
-			}
+		affected = append(affected, snapshot.name)
+		if err := i.disableAfterIncompleteRollback(snapshot.name); err != nil {
+			errs = append(errs, err)
 		}
+	}
+	if len(affected) > 0 {
+		errs = append(errs, fmt.Errorf("automatic-update policy rollback failed. Updates may be disabled. Check the policy and retry recovery to restore the original states of %s", strings.Join(affected, ", ")))
 	}
 	return errors.Join(errs...)
 }
@@ -298,6 +315,13 @@ func (i *Installer) restoreAutomaticUnits(snapshots []unitSnapshot) error {
 	for _, want := range snapshots {
 		if err := i.restoreAutomaticUnit(want); err != nil {
 			errs = append(errs, fmt.Errorf("restore automatic-update unit %s: %w", want.name, err))
+			// Never leave a newly enabled unit scheduled after rollback if
+			// restoring its original disabled state failed.
+			if want.enablement == "disabled" && !want.active {
+				if err := i.disableAfterIncompleteRollback(want.name); err != nil {
+					errs = append(errs, err)
+				}
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -437,9 +461,23 @@ func (i *Installer) acquireRuntimeLock(ctx context.Context, wait time.Duration) 
 	return nil, failure("acquire runtime lock", err)
 }
 
-func (i *Installer) quiesceExisting(ctx context.Context, upgrade bool) error {
+// The runtime lock already excludes service execution while settings are
+// written. Never change enablement links or stop the service for configuration.
+func (i *Installer) pauseProjectTimer(ctx context.Context, timer timerSnapshot) error {
+	if !timer.active {
+		return nil
+	}
+	return i.requiredCommandContext(ctx, "pause project timer", Command{
+		Name: "systemctl", Args: []string{"stop", "security-update-notify.timer"}, Timeout: 30 * time.Second,
+	})
+}
+
+func (i *Installer) quiesceExisting(ctx context.Context, upgrade, configureOnly bool, timer timerSnapshot) error {
 	if !upgrade {
 		return nil
+	}
+	if configureOnly {
+		return i.pauseProjectTimer(ctx, timer)
 	}
 	hasTimer := false
 	for _, name := range []string{TimerPath, PersistentTimerLink, RuntimeTimerLink} {

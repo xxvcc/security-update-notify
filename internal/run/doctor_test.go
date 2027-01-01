@@ -98,8 +98,9 @@ esac
 			"dnf-automatic.timer":          true,
 		},
 		values: map[string]string{
-			"dnf-automatic.service\x00Result":    "success",
-			"dnf-automatic.timer\x00ActiveState": "active",
+			"security-update-notify.timer\x00ActiveState": "active",
+			"dnf-automatic.service\x00Result":             "success",
+			"dnf-automatic.timer\x00ActiveState":          "active",
 		},
 	}
 
@@ -148,6 +149,16 @@ esac
 		}
 	}
 
+	for _, state := range []string{"inactive", "failed", "activating", ""} {
+		systemdQuery.values["security-update-notify.timer\x00ActiveState"] = state
+		output, got = captureDoctorOutput(t, func() int {
+			return Doctor(cfg, DoctorOpts{Version: "3.3.4", Lang: i18n.EN, EnvPath: envPath, SkipNotify: true, Systemd: systemdQuery})
+		})
+		if got != 1 || !strings.Contains(output, "SUN timer") {
+			t.Fatalf("project timer state %q incorrectly accepted: rc=%d\n%s", state, got, output)
+		}
+	}
+	systemdQuery.values["security-update-notify.timer\x00ActiveState"] = "active"
 	systemdQuery.values["dnf-automatic.timer\x00ActiveState"] = "inactive"
 	output, got = captureDoctorOutput(t, func() int {
 		return Doctor(checkedCfg, DoctorOpts{Version: "2.7.3", Lang: i18n.EN, EnvPath: checkedPath, SkipNotify: true, Systemd: systemdQuery})
@@ -178,7 +189,7 @@ esac
 }
 
 func TestDoctorWatchdogStatesDistinguishCheckedSkippedAndUnknown(t *testing.T) {
-	if got := doctorPendingState("apt", true, true, watchdog.Pending{}, watchdog.Patch{}); got != doctorCheckChecked {
+	if got := doctorPendingState("apt", true, true, watchdog.Pending{Known: true}, watchdog.Patch{}); got != doctorCheckChecked {
 		t.Fatalf("successful empty query state=%v want checked", got)
 	}
 	if got := doctorPendingState("apt", true, false, watchdog.Pending{}, watchdog.Patch{}); got != doctorCheckSkipped {
@@ -196,7 +207,7 @@ func TestDoctorWatchdogStatesDistinguishCheckedSkippedAndUnknown(t *testing.T) {
 	if got := doctorPendingState("dnf", true, true, watchdog.Pending{Count: 1}, watchdog.Patch{Sig: "dnf-security-transaction-invalid,"}); got != doctorCheckUnknown {
 		t.Fatalf("conservative DNF result state=%v want unknown", got)
 	}
-	if got := doctorPendingState("apt", true, false, watchdog.Pending{Count: 1}, watchdog.Patch{}); got != doctorCheckChecked {
+	if got := doctorPendingState("apt", true, false, watchdog.Pending{Known: true, Count: 1}, watchdog.Patch{}); got != doctorCheckChecked {
 		t.Fatalf("reported pending state=%v want checked", got)
 	}
 
@@ -287,6 +298,7 @@ func TestDPKGStatusIsInstalled(t *testing.T) {
 		want   bool
 	}{
 		{name: "installed", output: "Package: test\nStatus: install ok installed\n", want: true},
+		{name: "held and installed", output: "Status: hold ok installed\n", want: true},
 		{name: "config files remain", output: "Package: test\nStatus: deinstall ok config-files\n"},
 		{name: "unpacked", output: "Package: test\nStatus: install ok unpacked\n"},
 		{name: "status-like description", output: "Description: Status: install ok installed\n"},

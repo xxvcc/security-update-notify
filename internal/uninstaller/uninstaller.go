@@ -3,18 +3,16 @@ package uninstaller
 import (
 	"errors"
 	"fmt"
-
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
-
 	"time"
 
 	"github.com/xxvcc/security-update-notify/internal/aptconfig"
 	"github.com/xxvcc/security-update-notify/internal/commandpath"
 	"github.com/xxvcc/security-update-notify/internal/filetrust"
-
+	"github.com/xxvcc/security-update-notify/internal/installer/policybackup"
 	runlock "github.com/xxvcc/security-update-notify/internal/lock"
 	"github.com/xxvcc/security-update-notify/internal/sysexec"
 )
@@ -28,19 +26,19 @@ const (
 	timerStampLogical             = "/var/lib/systemd/timers/stamp-security-update-notify.timer"
 	aliasPath                     = "/usr/local/sbin/sun"
 	aliasTarget                   = "security-update-notify"
-	aptPeriodicLogical            = "/etc/apt/apt.conf.d/20auto-upgrades"
-	aptStableLogical              = aptPeriodicLogical + ".security-update-notify.bak"
-	aptAbsentLogical              = aptPeriodicLogical + ".security-update-notify.absent.bak"
-	aptLegacyAbsent               = aptPeriodicLogical + ".security-update-notify.absent"
+	aptPeriodicLogical            = policybackup.APTPath
+	aptStableLogical              = aptPeriodicLogical + policybackup.Stable
+	aptAbsentLogical              = aptPeriodicLogical + policybackup.Absent
+	aptLegacyAbsent               = aptPeriodicLogical + policybackup.LegacyAbsent
 	aptLegacyLocalPolicyLogical   = "/etc/apt/apt.conf.d/52unattended-upgrades-local"
-	aptDependencyProof            = aptPeriodicLogical + ".security-update-notify.dependency-default.bak"
-	aptAbsentContents             = "security-update-notify: original file absent\n"
-	dnfAutomaticName              = "automatic.conf"
-	dnfStableName                 = dnfAutomaticName + ".security-update-notify.bak"
-	dnfAbsentName                 = dnfAutomaticName + ".security-update-notify.absent.bak"
-	dnfDependencyProofName        = dnfAutomaticName + ".security-update-notify.dependency-default.bak"
-	dnf4AbsentContents            = "security-update-notify: original file absent; engine=dnf4\n"
-	dnf5AbsentContents            = "security-update-notify: original file absent; engine=dnf5\n"
+	aptDependencyProof            = aptPeriodicLogical + policybackup.Proof
+	aptAbsentContents             = policybackup.APTAbsent
+	dnfAutomaticName              = policybackup.DNFFile
+	dnfStableName                 = dnfAutomaticName + policybackup.Stable
+	dnfAbsentName                 = dnfAutomaticName + policybackup.Absent
+	dnfDependencyProofName        = dnfAutomaticName + policybackup.Proof
+	dnf4AbsentContents            = policybackup.DNF4Absent
+	dnf5AbsentContents            = policybackup.DNF5Absent
 	installLockLogical            = "/run/security-update-notify.install.lock"
 	runtimeLockLogical            = "/run/security-update-notify.lock"
 	systemctlTimeout              = 30 * time.Second

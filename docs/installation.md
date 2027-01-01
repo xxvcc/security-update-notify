@@ -4,6 +4,8 @@
 
 本页面向安装和自动化部署 SUN 的管理员，包含通知平台准备、高保障首次安装、便捷安装、非交互参数、验证和升级。
 
+在已安装 SUN 的机器上，`sun.sh` 优先调用本地程序执行日常命令。3.2 起可使用本地菜单。使用 3.3.3 或更早版本的用户，请先[升级](#升级)到 3.5.0 或更高版本，再使用 `status` 和 `test --channel`。本机程序损坏或缺失时，可用 `sudo bash -p ./sun.sh --rescue status --json` 联网下载并强制验签。救援模式下 `version` 表示正在运行的救援程序版本。救援命令限 `status`、`doctor`、`test` 和 `uninstall`。
+
 ## 快速开始
 
 ### 1. 准备消息通知
@@ -175,7 +177,7 @@ SUN_ROOT
 
 #### 便捷一行安装（兼容入口）
 
-网站引导器会下载最新签名 Release、校验 `.sha256` 与 GPG 签名（默认必须通过），然后启动交互式菜单：
+首次运行时，引导器先显示菜单。选择 `1` 后才下载最新发行包、校验 `.sha256` 和 GPG 签名并启动安装。退出不会下载发行包。已有支持菜单的版本时，下列命令会打开本机菜单。
 
 ```bash
 set -o pipefail
@@ -205,19 +207,21 @@ sudo ./security-update-notify install
 - Telegram Bot Token / Chat ID；和/或
 - 飞书 App ID / 隐藏输入的 App Secret，然后从自动扫描结果中选择接收人；
 - 每日检查时间，默认 `09:00`；
-- 重复提醒策略；
-- 安装后是否发送测试消息；首次配置飞书或更换接收人时默认发送一条仅飞书的验证消息，输入 `n` 可跳过。
+- 重复提醒策略，新安装默认使用分级提醒（`tiered`）；
+- 首次配置飞书或更换应用、App Secret、接收人时，是否在提交前发送一条飞书验证消息（默认发送，输入 `n` 可跳过）。其他情况下可选择在安装后测试所有已配置的平台。
 
 如果想跳过交互式语言选择，可在命令行加 `--lang zh` 或 `--lang en`。
 
 写入配置前，安装器会先做接收平台预检：
 
 - Telegram：使用 `getMe` 验证 Bot Token，并用 `sendMessage` 验证 Chat ID 与权限；只读 `getMe` 会对连接重置、超时、HTTP 408、429 和 5xx 最多尝试三次，429 会遵循最长 30 秒的服务端 `retry_after`。为避免重复消息，`sendMessage` 只在服务端明确返回 HTTP 429 时重试；传输错误、HTTP 408、5xx 和响应中断作为临时失败返回，但不立即重发。持续的临时网络故障不会被误报为 Token 无效，也不会清空旧凭据；交互模式可重试、跳过本次预检或中止，非交互模式以退出码 `75` 失败并回滚；
-- 飞书：获取 `tenant_access_token` 后扫描应用通讯录范围内的在职员工；如已显式提供 `open_id`，则只验证应用凭据。Token 和通讯录等可安全重复的请求会有界重试 HTTP 408/429/5xx；消息 POST 遇到 HTTP 408 或 5xx 只返回临时失败，不立即重发。安装预检不会发送消息。
+- 飞书会获取 `tenant_access_token` 并扫描应用通讯录范围内的在职员工。显式提供 `open_id` 可跳过通讯录扫描。凭据检查和通讯录扫描本身不会发送消息。遇到 HTTP 408、429 或 5xx 时，安装器会在限定次数内重试这些请求。发送消息时遇到 HTTP 408 或 5xx 则返回临时失败，不立即重发。
 
 扫描结果受飞书应用“通讯录数据范围”限制。扫描失败或没有可见员工时，交互安装器允许重试、手动输入当前应用下的 `open_id`，或中止安装；非交互模式必须显式提供 `--feishu-receive-id`。
 
-首次配置飞书或更换应用、Secret、接收人时，安装器默认发送一条仅飞书的强验证消息，用于确认所选 `open_id` 位于机器人的可用范围内；交互模式输入 `n`，或使用 `--skip-feishu-test`、`--skip-notify-test`，可明确跳过。非交互模式不会弹出确认，但同样默认执行强验证。强验证会等待现有检查释放运行锁（最多 60 秒），超时或发送失败都会回滚，不能把“未发送”误判为成功。显式 `--send-test` 会在安装后额外测试全部已配置接收平台，并覆盖 skip 对“额外发送”的抑制；这条额外测试是咨询项，失败会显示警告但不会回滚已经完成的核心安装或关闭 timer。独立命令 `security-update-notify test --send-test` 仍以发送结果决定自身退出码。
+首次配置飞书或更换应用、App Secret、接收人时，安装器默认在提交前另发一条飞书消息，验证机器人能否联系该接收人。**即使显式提供了 `open_id`，也会默认发送。** 交互模式下可输入 `n` 跳过。非交互模式下不会询问，如需跳过请使用 `--skip-feishu-test` 或 `--skip-notify-test`。验证默认等待运行锁最多 60 秒，超时或发送失败都会回滚。
+
+显式 `--send-test` 会在安装后额外测试全部已配置接收平台，并覆盖 skip 对“额外发送”的抑制；这条额外测试是咨询项，失败会显示警告但不会回滚已经完成的核心安装或关闭 timer。独立命令 `security-update-notify test --send-test` 仍以发送结果决定自身退出码。
 
 ### 3. 验证
 
@@ -228,6 +232,8 @@ sudo security-update-notify test --simulate-reboot --no-dedupe
 ```
 
 模拟重启测试只会发送测试提醒，**不会真的重启服务器**。
+
+`test` 从自检到发送使用同一份配置，默认等待运行锁 60 秒。可用 `--wait-lock 0` 禁止等待，锁忙时退出码为 75。加上 `--no-dedupe` 会强制本次测试发送，测试记录与正式提醒分开保存。
 
 ## 非交互式安装
 
@@ -339,9 +345,15 @@ curl -fsSL https://dl.ll.cd/security-update-notify/sun.sh | sudo /bin/bash -p -s
 
 已安装 SUN 后，也可以直接运行 `sudo security-update-notify upgrade`。一键安装器和内置升级都会优先读取 `https://dl.ll.cd/security-update-notify/latest.json` 并从同一镜像下载签名资产；镜像索引或完整资产集合传输失败时自动回退 GitHub。下载完成后仍会校验 `.sha256`，并用内置 pin 的指纹强制校验 GPG 签名（默认 fail-closed，缺签名即拒绝）后才升级。镜像只提供传输可用性，不是信任根。
 
-如果已安装过 SUN，安装器会自动读取 `/etc/security-update-notify/telegram.env` 和现有 timer 时间，并复用未显式覆盖的设置。运行 `sudo security-update-notify configure notifications` 可以事务化更改接收平台、Telegram 配置、飞书应用、App Secret 或接收人。移除接收平台会删除其保存凭据，新增或修改只重复验证受影响的平台；任一步失败都会随安装事务回滚。旧配置没有 `NOTIFY_CHANNELS` 时自动按 `telegram` 处理，未显式覆盖的其他选项继续沿用。
+如果已安装过 SUN，安装器会自动读取 `/etc/security-update-notify/telegram.env` 和现有 timer 时间，并复用未显式覆盖的设置。运行 `sudo security-update-notify configure notifications` 可以事务化更改接收平台、Telegram 配置、飞书应用、App Secret 或接收人。移除接收平台会删除其保存凭据，新增或修改只重复验证受影响的平台；事务提交前的普通失败会触发回滚，恢复边界见下文。旧配置没有 `NOTIFY_CHANNELS` 时按 `telegram` 处理。升级保留已有提醒策略，旧配置没有 `DEDUP_MODE` 时沿用 `daily`。
 
 升级前会备份关键文件到 `/var/backups/security-update-notify/<timestamp>`，但飞书 App Secret 不进入该备份。普通失败和终止信号会在退出前回滚，并恢复 SUN timer 安装前的启用链接与 active 状态；SIGKILL、崩溃或掉电后的下一次安装会先恢复可安全回滚的中断事务。包管理器尚未完成可信状态捕获时不会自动猜测回滚，事务现场会保留且安装/卸载均失败关闭；完整边界和人工处置要求见[安装事务与中断恢复](operations.md#安装事务与中断恢复)。升级后默认运行自检；可用 `--notify-upgrade 1` 向已配置接收平台发送升级通知。升级通知采用 best-effort 语义，不会因通知失败回滚已经完成的升级，也不会整体重试双发而重复已成功平台。
+
+3.5.0 的 `sun.sh` 会检查本机程序并调用它执行 `configure notifications` 和 `check-upgrade`。如果本机仍是 3.3.3，修改通知设置仍会走完整安装流程，请先升级本机程序。只有配置、没有程序时，请先安装。升级到 3.5.0 后，修改通知设置会保留本机程序、自动更新策略和定时器的启用及运行状态。只有显式传入 `--time` 才会重写定时器文件。重复传入相同的接收人和令牌不会触发默认预检。显式提供飞书 App Secret 时仍会验证凭据。
+
+**手工回退到 3.3.3** 需要成套恢复升级前的程序、配置文件和配套凭据。3.5.0 可以直接读取 3.3.3 的配置，无需手工迁移。写回时 `CONFIG_VERSION` 仍为 `4`，但会新增 `NOTIFY_RECOVERY` 和 `SUMMARY_DAYS`，即使两者都保持默认值 `0`，3.3.3 也会拒绝读取。因此请勿只替换二进制文件。使用飞书时，请在升级前确认能从独立的安全来源恢复 App Secret。
+
+引导脚本升级会拒绝比本机更旧的候选版本。仅在新版本提交成功后发送升级通知，并注明自检通过、失败或跳过。同版本重装不发送升级通知。尽力支持的系统请运行 `sudo security-update-notify upgrade --allow-best-effort`。旧版本若不识别此选项，可在上方一键升级命令末尾加上 `--allow-best-effort`。
 
 ## 相关文档
 

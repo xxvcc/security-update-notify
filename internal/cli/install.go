@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-
 	"time"
 
 	"github.com/xxvcc/security-update-notify/internal/config"
@@ -17,6 +16,7 @@ import (
 	"github.com/xxvcc/security-update-notify/internal/sysexec"
 	"github.com/xxvcc/security-update-notify/internal/telegram"
 	"github.com/xxvcc/security-update-notify/internal/textsafe"
+	"github.com/xxvcc/security-update-notify/internal/version"
 )
 
 type installerAPI interface {
@@ -46,14 +46,15 @@ type installConsole struct {
 }
 
 type installCommand struct {
-	console      installConsole
-	newInstaller func() (installerAPI, error)
-	readRuntime  func() ([]byte, error)
-	loadConfig   func(string) (*config.Config, error)
-	effectiveUID func() int
-	telegram     telegramPreflight
-	feishu       feishuPreflight
-	hostname     func() (string, error)
+	console        installConsole
+	runtimeVersion string
+	newInstaller   func() (installerAPI, error)
+	readRuntime    func() ([]byte, error)
+	loadConfig     func(string) (*config.Config, error)
+	effectiveUID   func() int
+	telegram       telegramPreflight
+	feishu         feishuPreflight
+	hostname       func() (string, error)
 }
 
 type installArguments struct {
@@ -107,132 +108,84 @@ func defaultInstallCommandWithReader(reader *bufio.Reader) *installCommand {
 	return command
 }
 
-func installModeWithReader(_ string, args []string, reader *bufio.Reader) int {
-	return defaultInstallCommandWithReader(reader).run(args, false)
+func installModeWithReader(ver string, args []string, reader *bufio.Reader) int {
+	command := defaultInstallCommandWithReader(reader)
+	command.runtimeVersion = ver
+	return command.run(args, false)
 }
 
-func configureModeWithReader(_ string, args []string, reader *bufio.Reader) int {
+func configureModeWithReader(ver string, args []string, reader *bufio.Reader) int {
 	if len(args) == 0 || args[0] != "notifications" {
 		fmt.Fprintln(os.Stderr, "Usage: security-update-notify configure notifications [install options]")
 		return 2
 	}
-	return defaultInstallCommandWithReader(reader).run(args[1:], true)
+	command := defaultInstallCommandWithReader(reader)
+	command.runtimeVersion = ver
+	return command.run(args[1:], true)
 }
 
+var errConfigUnchanged = errors.New("notification settings were not changed")
+
 func (c *installCommand) run(rawArgs []string, configure bool) int {
-	parsed, err := c.parse(rawArgs)
+	parsed, err := c.parse(rawArgs, false)
 	if err != nil {
 		fmt.Fprintln(c.console.errOut, safeCLIText(err.Error()))
 		return 2
 	}
+	configure = configure || parsed.configure
 	if parsed.help {
 		c.printUsage(configure, parsed.lang)
 		return 0
-	}
-	if parsed.configure {
-		configure = true
 	}
 	if c.effectiveUID() != 0 {
 		c.say(c.console.errOut, parsed.lang, "请以 root 运行。", "Please run as root.")
 		return 1
 	}
-	defer func() { zeroCLIBytes(parsed.feishuSecret) }()
-	parsed.lang, err = c.chooseLanguage(parsed.lang, parsed.nonInteractive)
-	if err != nil {
-		fmt.Fprintln(c.console.errOut, safeCLIText(err.Error()))
+	upgrade := os.Getenv("SECURITY_UPDATE_NOTIFY_UPGRADE") == "1"
+	if configure && upgrade {
+		c.say(c.console.errOut, parsed.lang, "不能同时配置和升级。", "Cannot combine configuration and upgrade.")
 		return 2
 	}
-
-	current, err := c.loadConfig(defaultEnvFile)
-	if err != nil {
-		fmt.Fprintln(c.console.errOut, safeCLIText(err.Error()))
-		return 2
-	}
-	existing := current.Has("CONFIG_VERSION") || current.Has("NOTIFY_CHANNELS")
-	if configure && !existing {
-		c.say(c.console.errOut, parsed.lang, "尚未检测到已有安装。", "No existing installation was detected.")
-		return 2
-	}
-	if configure && parsed.nonInteractive && len(parsed.config) == 0 && parsed.checkTime == "" && parsed.telegramTokenFile == "" && parsed.feishuSecretFile == "" {
-		c.say(c.console.errOut, parsed.lang, "非交互配置没有提供任何修改。", "No non-interactive configuration changes were supplied.")
-		return 2
-	}
-
 	api, err := c.newInstaller()
 	if err != nil {
 		fmt.Fprintln(c.console.errOut, safeCLIText(err.Error()))
 		return 1
 	}
-	if parsed.telegramTokenFile != "" {
-		token, readErr := api.ReadTelegramTokenFile(parsed.telegramTokenFile)
-		if readErr != nil {
-			fmt.Fprintln(c.console.errOut, safeCLIText(readErr.Error()))
-			return installer.ExitCode(readErr)
-		}
-		parsed.config["TELEGRAM_BOT_TOKEN"] = token
-	}
-	if parsed.feishuSecretFile != "" {
-		secret, readErr := api.ReadFeishuSecretFile(parsed.feishuSecretFile)
-		if readErr != nil {
-			fmt.Fprintln(c.console.errOut, safeCLIText(readErr.Error()))
-			return installer.ExitCode(readErr)
-		}
-		parsed.feishuSecret = secret
-	}
-
-	original := current.Map()
-	effective := cloneCLIConfig(original)
-	for key, value := range parsed.config {
-		effective[key] = value
-	}
-	changedBeforeWizard := len(parsed.config) > 0 || parsed.checkTime != "" || len(parsed.feishuSecret) > 0
-	if configure && !parsed.nonInteractive {
-		changed, wizardErr := c.configureWizard(&parsed, effective)
-		if wizardErr != nil {
-			fmt.Fprintln(c.console.errOut, safeCLIText(wizardErr.Error()))
-			return 2
-		}
-		if !changed && !changedBeforeWizard {
-			c.say(c.console.out, parsed.lang, "消息通知设置未修改。", "Message notification settings were not changed.")
-			return 0
-		}
-		for key, value := range parsed.config {
-			effective[key] = value
-		}
-	}
-	if err := c.completeRequiredInputs(&parsed, effective, original, existing); err != nil {
-		fmt.Fprintln(c.console.errOut, safeCLIText(err.Error()))
-		return installer.ExitCode(err)
-	}
-	if err := c.completeInstallPreferences(&parsed, effective, original, existing); err != nil {
-		fmt.Fprintln(c.console.errOut, safeCLIText(err.Error()))
-		return installer.ExitCode(err)
-	}
-
-	runtime, err := c.readRuntime()
-	if err != nil {
-		fmt.Fprintln(c.console.errOut, "read runtime:", safeCLIText(err.Error()))
-		return 1
-	}
-	preflight := c.makePreflight(&parsed, effective, original, existing)
+	defer func() { zeroCLIBytes(parsed.feishuSecret) }()
 	installContext, installComplete := sysexec.TerminationContext(context.Background())
 	defer installComplete()
 	c.console.context = installContext
 	defer func() { c.console.context = nil }()
 	result, err := api.Install(installContext, installer.Options{
-		Config: parsed.config, CheckTime: parsed.checkTime, AllowBestEffort: parsed.allowBestEffort,
-		Payload: installer.Payload{Runtime: runtime}, FeishuSecret: parsed.feishuSecret,
-		Preflight: preflight, ConfirmDependencies: c.confirmDependencies(&parsed),
-		SendTest: parsed.sendTest, SkipPostInstallCheck: parsed.skipPostInstallCheck,
 		LockWait: parsed.lockWait, LockWaitSet: parsed.lockWaitSet,
+		RuntimeVersion: c.runtimeVersion, ConfigureOnly: configure, UpgradeOnly: upgrade,
+		BeforePrepare: func(ctx context.Context, options *installer.Options) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			lockedArgs, err := c.parse(rawArgs, true)
+			if err != nil {
+				return invalidCLI(err)
+			}
+			parsed = lockedArgs
+			return c.prepareInstall(api, &parsed, options)
+		},
 	})
 	installComplete()
+	// Only the exact no-change result is successful. A joined error (e.g.
+	// releasing the installer lock failed) must still be reported.
+	if err == errConfigUnchanged {
+		c.say(c.console.out, parsed.lang, "消息通知设置未修改。", "Message notification settings were not changed.")
+		return 0
+	}
 	if err != nil {
 		fmt.Fprintln(c.console.errOut, safeCLIText(err.Error()))
 		return installer.ExitCode(err)
 	}
 	actionZH, actionEN := "已安装 security-update-notify。", "Installed security-update-notify."
-	if result.Upgrade {
+	if configure {
+		actionZH, actionEN = "已更新消息通知设置。", "Updated notification settings."
+	} else if result.Upgrade && version.IsNewer(result.PreviousVersion, c.runtimeVersion) {
 		actionZH, actionEN = "已升级 security-update-notify。", "Upgraded security-update-notify."
 	}
 	c.say(c.console.out, parsed.lang, actionZH, actionEN)
@@ -246,6 +199,88 @@ func (c *installCommand) run(rawArgs []string, configure bool) int {
 	c.reportPostInstallTest(parsed.lang, result.PostInstallTest)
 	c.reportPostInstallDoctor(parsed.lang, result.PostInstallDoctor)
 	return 0
+}
+
+func (c *installCommand) prepareInstall(api installerAPI, parsed *installArguments, options *installer.Options) error {
+	lang, err := c.chooseLanguage(parsed.lang, parsed.nonInteractive)
+	if err != nil {
+		return invalidCLI(err)
+	}
+	parsed.lang = lang
+	current, err := c.loadConfig(defaultEnvFile)
+	if err != nil {
+		return invalidCLI(err)
+	}
+	// Installations before 1.5 stored Telegram credentials without a schema
+	// version. Keep their timer and reminder defaults during migration.
+	existing := current.Has("CONFIG_VERSION") || current.Has("NOTIFY_CHANNELS") ||
+		(current.Get("TELEGRAM_BOT_TOKEN") != "" && current.Get("TELEGRAM_CHAT_ID") != "")
+	if options.ConfigureOnly && !existing {
+		return invalidCLI(errors.New(c.pick(parsed.lang, "尚未检测到已有安装。", "No existing installation was detected.")))
+	}
+	if options.ConfigureOnly && parsed.nonInteractive && len(parsed.config) == 0 && parsed.checkTime == "" && parsed.telegramTokenFile == "" && parsed.feishuSecretFile == "" {
+		return invalidCLI(errors.New(c.pick(parsed.lang, "非交互配置没有提供任何修改。", "No non-interactive configuration changes were supplied.")))
+	}
+	if parsed.telegramTokenFile != "" {
+		token, readErr := api.ReadTelegramTokenFile(parsed.telegramTokenFile)
+		if readErr != nil {
+			return readErr
+		}
+		parsed.config["TELEGRAM_BOT_TOKEN"] = token
+	}
+	if parsed.feishuSecretFile != "" {
+		secret, readErr := api.ReadFeishuSecretFile(parsed.feishuSecretFile)
+		if readErr != nil {
+			return readErr
+		}
+		parsed.feishuSecret = secret
+	}
+
+	original := current.Map()
+	if existing && !current.Has("NOTIFY_CHANNELS") {
+		// Older configurations predate multiple notification channels.
+		// An explicitly empty value must still fail validation.
+		original["NOTIFY_CHANNELS"] = "telegram"
+	}
+	effective := cloneCLIConfig(original)
+	for key, value := range parsed.config {
+		effective[key] = value
+	}
+	changedBeforeWizard := len(parsed.config) > 0 || parsed.checkTime != "" || len(parsed.feishuSecret) > 0
+	if options.ConfigureOnly && !parsed.nonInteractive {
+		changed, wizardErr := c.configureWizard(parsed, effective)
+		if wizardErr != nil {
+			return invalidCLI(wizardErr)
+		}
+		if !changed && !changedBeforeWizard {
+			return errConfigUnchanged
+		}
+		for key, value := range parsed.config {
+			effective[key] = value
+		}
+	}
+	if err := c.completeRequiredInputs(parsed, effective, original, existing); err != nil {
+		return err
+	}
+	changes := compareNotifications(original, effective, len(parsed.feishuSecret) > 0)
+	if err := c.completeInstallPreferences(parsed, effective, existing, changes); err != nil {
+		return err
+	}
+
+	runtime, err := c.readRuntime()
+	if err != nil {
+		return fmt.Errorf("read runtime: %w", err)
+	}
+	options.Config = parsed.config
+	options.CheckTime = parsed.checkTime
+	options.AllowBestEffort = parsed.allowBestEffort
+	options.Payload.Runtime = runtime
+	options.FeishuSecret = parsed.feishuSecret
+	options.Preflight = c.makePreflight(parsed, changes)
+	options.ConfirmDependencies = c.confirmDependencies(parsed)
+	options.SendTest = parsed.sendTest
+	options.SkipPostInstallCheck = parsed.skipPostInstallCheck
+	return nil
 }
 
 func (c *installCommand) reportPostInstallTest(lang string, result *installer.CommandResult) {

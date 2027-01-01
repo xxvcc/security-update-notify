@@ -97,11 +97,11 @@ func selectDNFAutomaticUnit(generation backend.DNFGeneration, isEnabled func(str
 		}
 		return dnfAutomaticUnit{Timer: "dnf5-automatic.timer", Service: "dnf5-automatic.service"}
 	}
-	return dnfAutomaticUnit{
-		Timer:   "dnf-automatic.timer",
-		Service: "dnf-automatic.service",
-		Enabled: isEnabled("dnf-automatic.timer"),
+	enabled := isEnabled("dnf-automatic.timer")
+	if !enabled && generation == backend.DNF4 && isEnabled("dnf-automatic-install.timer") {
+		return dnfAutomaticUnit{Timer: "dnf-automatic-install.timer", Service: "dnf-automatic-install.service", Enabled: true}
 	}
+	return dnfAutomaticUnit{Timer: "dnf-automatic.timer", Service: "dnf-automatic.service", Enabled: enabled}
 }
 
 func rewriteDNFHealthUnitNames(text string, unit dnfAutomaticUnit) string {
