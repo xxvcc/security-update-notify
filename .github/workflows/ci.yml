@@ -492,7 +492,8 @@ jobs:
   multiarch:
     if: ${{ github.event_name != 'release' && needs.changes.outputs.full_ci == 'true' }}
     needs: [changes, package]
-    runs-on: ubuntu-latest
+    # Keep the qemu-*-static executables in sync with mirror verification.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       GOTOOLCHAIN: local

@@ -41,6 +41,15 @@ EOF
     apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 \
       -o Acquire::https::Timeout=30 -o APT::Update::Error-Mode=any update
     ;;
+  rocky:10.*:rocky-bootstrap)
+    # Rocky's mirror list can return HTTP 200 without a single usable URL.
+    # Use the image's official base URLs over HTTPS for the enabled repos.
+    sed -Ei '/^\[(baseos|appstream|extras)\]$/,/^\[/ {
+      s|^mirrorlist=|#mirrorlist=|
+      s|^#baseurl=http://dl\.rockylinux\.org/|baseurl=https://dl.rockylinux.org/|
+    }' /etc/yum.repos.d/rocky{,-extras}.repo
+    echo 'CI fixture: Rocky Linux 10 official HTTPS repositories with package signatures enabled.'
+    ;;
   fedora:44:rocky-bootstrap)
     # Use the same repository metadata without the stalled zchunk transfer path.
     # Keep repository URLs, TLS, GPG and checksum verification unchanged.

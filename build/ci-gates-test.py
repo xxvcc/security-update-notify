@@ -133,6 +133,11 @@ git() {
             p = self.bash(step(CI["jobs"]["bootstrap"], "shell_syntax"))
             self.assertEqual(p.returncode == 0, bad is None, (bad, p.stderr))
 
+    def test_qemu_runners_support_static_emulator_paths(self):
+        for job in (CI["jobs"]["multiarch"], MIRROR["jobs"]["verify-release"]):
+            self.assertEqual(job["runs-on"], "ubuntu-24.04")
+            self.assertIn("qemu-user-static", commands(job))
+
     def test_multiarch_uses_isolated_state(self):
         # Run the packaged-architecture gate intact with five fixture runtimes.
         self.assertIn("bash build/multiarch-test.sh package", commands(CI["jobs"]["multiarch"]))

@@ -21,7 +21,8 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'release' &&
        github.event.workflow_run.conclusion == 'success')
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 only offers qemu-user-static as a virtual package.
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
       artifact_name: ${{ steps.bundle.outputs.artifact-name }}
