@@ -15,7 +15,44 @@ import (
 	"github.com/xxvcc/security-update-notify/internal/filetrust"
 )
 
-func (f *RootFS) WriteFileAtomic(logicalPath string, data []byte, perm fs.FileMode) (returnErr error) {
+func (f *RootFS) WriteFileAtomic(logicalPath string, data []byte, perm fs.FileMode) error {
+	return f.writeFileAtomic(logicalPath, data, func(file *os.File) error {
+		return file.Chmod(perm.Perm())
+	})
+}
+
+// WriteFileAtomicLike keeps the access policy of the verified file from which
+// data was derived. Bind that policy to the same inode, including when a
+// missing configuration is rebuilt from a protected baseline.
+func (f *RootFS) WriteFileAtomicLike(logicalPath string, data []byte, template string, expected fs.FileInfo) error {
+	if expected == nil || !expected.Mode().IsRegular() {
+		return errors.New("expected a verified regular file as the metadata template")
+	}
+	state, err := regularFileStateFromInfo(expected)
+	if err != nil {
+		return err
+	}
+	source, err := f.OpenFileNoFollow(template, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	if err := f.revalidateRegularFileState(template, source, state); err != nil {
+		return err
+	}
+	attrs, supported, err := readFileXattrs(source)
+	if err != nil {
+		return err
+	}
+	return f.writeFileAtomic(logicalPath, data, func(file *os.File) error {
+		if err := preserveRegularAccess(expected, attrs, supported, file); err != nil {
+			return err
+		}
+		return f.revalidateRegularFileState(template, source, state)
+	})
+}
+
+func (f *RootFS) writeFileAtomic(logicalPath string, data []byte, setAccess func(*os.File) error) (returnErr error) {
 	directory, file, temporary, destination, err := f.newAtomicFile(logicalPath)
 	if err != nil {
 		return err
@@ -27,10 +64,10 @@ func (f *RootFS) WriteFileAtomic(logicalPath string, data []byte, perm fs.FileMo
 		}
 		returnErr = errors.Join(returnErr, file.Close(), directory.Close())
 	}()
-	if err := file.Chmod(perm.Perm()); err != nil {
+	if _, err := file.Write(data); err != nil {
 		return err
 	}
-	if _, err := file.Write(data); err != nil {
+	if err := setAccess(file); err != nil {
 		return err
 	}
 	if err := file.Sync(); err != nil {
@@ -40,6 +77,11 @@ func (f *RootFS) WriteFileAtomic(logicalPath string, data []byte, perm fs.FileMo
 		return err
 	}
 	committed = true
+	if f.beforeAtomicDirectorySync != nil {
+		if err := f.beforeAtomicDirectorySync(directory, destination); err != nil {
+			return err
+		}
+	}
 	return directory.Sync()
 }
 
@@ -369,7 +411,7 @@ func cleanupAtomicFile(directory, file *os.File, name string) error {
 	return nil
 }
 
-func preserveRegularMetadata(sourceInfo fs.FileInfo, sourceXattrs map[string][]byte, sourceXattrsSupported bool, target *os.File) error {
+func preserveRegularAccess(sourceInfo fs.FileInfo, sourceXattrs map[string][]byte, sourceXattrsSupported bool, target *os.File) error {
 	targetInfo, err := target.Stat()
 	if err != nil {
 		return err
@@ -385,7 +427,11 @@ func preserveRegularMetadata(sourceInfo fs.FileInfo, sourceXattrs map[string][]b
 	if err := target.Chmod(mode); err != nil {
 		return fmt.Errorf("preserve file mode: %w", err)
 	}
-	if err := applyFileXattrs(target, sourceXattrs, sourceXattrsSupported); err != nil {
+	return applyFileXattrs(target, sourceXattrs, sourceXattrsSupported)
+}
+
+func preserveRegularMetadata(sourceInfo fs.FileInfo, sourceXattrs map[string][]byte, sourceXattrsSupported bool, target *os.File) error {
+	if err := preserveRegularAccess(sourceInfo, sourceXattrs, sourceXattrsSupported, target); err != nil {
 		return err
 	}
 	stamp := syscall.NsecToTimespec(sourceInfo.ModTime().UnixNano())

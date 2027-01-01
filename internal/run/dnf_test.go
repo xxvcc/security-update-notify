@@ -298,6 +298,13 @@ func TestSelectDNFAutomaticUnit(t *testing.T) {
 			wantCalls:  []string{"dnf5-automatic.timer", "dnf-automatic.timer"},
 		},
 		{
+			name:       "dnf4 install",
+			generation: backend.DNF4,
+			enabled:    map[string]bool{"dnf-automatic-install.timer": true},
+			want:       dnfAutomaticUnit{Timer: "dnf-automatic-install.timer", Service: "dnf-automatic-install.service", Enabled: true},
+			wantCalls:  []string{"dnf-automatic.timer", "dnf-automatic-install.timer"},
+		},
+		{
 			name:       "dnf4",
 			generation: backend.DNF4,
 			enabled:    map[string]bool{"dnf-automatic.timer": true},

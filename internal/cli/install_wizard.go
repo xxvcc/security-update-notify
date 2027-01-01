@@ -5,8 +5,8 @@ import (
 )
 
 func (c *installCommand) completeRequiredInputs(parsed *installArguments, effective, original map[string]string, existing bool) error {
-	channels := effective["NOTIFY_CHANNELS"]
-	if channels == "" {
+	channels, supplied := effective["NOTIFY_CHANNELS"]
+	if !supplied {
 		if parsed.nonInteractive {
 			channels = "telegram"
 		} else {
@@ -23,7 +23,9 @@ func (c *installCommand) completeRequiredInputs(parsed *installArguments, effect
 	if err != nil {
 		return invalidCLI(err)
 	}
-	parsed.config["NOTIFY_CHANNELS"] = normalized
+	if _, explicit := parsed.config["NOTIFY_CHANNELS"]; explicit {
+		parsed.config["NOTIFY_CHANNELS"] = normalized
+	}
 	effective["NOTIFY_CHANNELS"] = normalized
 	if selectedCLIChannel(normalized, "telegram") {
 		if effective["TELEGRAM_BOT_TOKEN"] == "" {
@@ -108,7 +110,7 @@ func (c *installCommand) configureWizard(parsed *installArguments, effective map
 			currentChannels, changed = channels, true
 		}
 	} else {
-		currentChannels, changed = parsed.config["NOTIFY_CHANNELS"], true
+		changed = true
 	}
 	_, telegramTokenExplicit := parsed.config["TELEGRAM_BOT_TOKEN"]
 	_, telegramChatExplicit := parsed.config["TELEGRAM_CHAT_ID"]
@@ -166,7 +168,7 @@ func (c *installCommand) configureWizard(parsed *installArguments, effective map
 	return changed, nil
 }
 
-func (c *installCommand) completeInstallPreferences(parsed *installArguments, effective, original map[string]string, existing bool) error {
+func (c *installCommand) completeInstallPreferences(parsed *installArguments, effective map[string]string, existing bool, changes notificationChanges) error {
 	if parsed.checkTime == "" && !existing {
 		if parsed.nonInteractive {
 			parsed.checkTime = "09:00"
@@ -181,8 +183,10 @@ func (c *installCommand) completeInstallPreferences(parsed *installArguments, ef
 
 	mode := effective["DEDUP_MODE"]
 	if mode == "" {
-		if parsed.nonInteractive {
+		if existing {
 			mode = "daily"
+		} else if parsed.nonInteractive {
+			mode = "tiered"
 		} else {
 			choice, err := c.promptDedupMode(parsed.lang)
 			if err != nil {
@@ -191,7 +195,9 @@ func (c *installCommand) completeInstallPreferences(parsed *installArguments, ef
 			switch choice {
 			case "1":
 				mode = "once"
-			case "", "2":
+			case "", "4":
+				mode = "tiered"
+			case "2":
 				mode = "daily"
 			case "3":
 				mode = "interval"
@@ -201,7 +207,10 @@ func (c *installCommand) completeInstallPreferences(parsed *installArguments, ef
 	}
 	if mode == "always" {
 		mode = "once"
-		parsed.config["DEDUP_MODE"], effective["DEDUP_MODE"] = mode, mode
+		effective["DEDUP_MODE"] = mode
+		if _, explicit := parsed.config["DEDUP_MODE"]; explicit {
+			parsed.config["DEDUP_MODE"] = mode
+		}
 	}
 	if mode == "interval" && effective["DEDUP_INTERVAL_DAYS"] == "" {
 		days := "3"
@@ -216,19 +225,7 @@ func (c *installCommand) completeInstallPreferences(parsed *installArguments, ef
 		parsed.config["DEDUP_INTERVAL_DAYS"], effective["DEDUP_INTERVAL_DAYS"] = days, days
 	}
 
-	channels, _ := normalizeCLIChannels(effective["NOTIFY_CHANNELS"])
-	originalChannels := ""
-	if existing {
-		originalChannels = original["NOTIFY_CHANNELS"]
-		if originalChannels == "" {
-			originalChannels = "telegram"
-		}
-		originalChannels, _ = normalizeCLIChannels(originalChannels)
-	}
-	_, appChanged := parsed.config["FEISHU_APP_ID"]
-	_, receiverChanged := parsed.config["FEISHU_RECEIVE_ID"]
-	feishuNeedsDeliveryTest := !parsed.skipFeishu && selectedCLIChannel(channels, "feishu") &&
-		(!existing || !selectedCLIChannel(originalChannels, "feishu") || appChanged || receiverChanged || len(parsed.feishuSecret) > 0 || effective["FEISHU_RECEIVE_ID"] == "")
+	feishuNeedsDeliveryTest := !parsed.skipFeishu && (changes.feishu || changes.selectRecipient)
 	if parsed.sendTest {
 		// An explicit all-platform test does not weaken the transaction-scoped
 		// validation required for a new or changed Feishu recipient.
@@ -246,8 +243,8 @@ func (c *installCommand) completeInstallPreferences(parsed *installArguments, ef
 	var err error
 	if feishuNeedsDeliveryTest {
 		approved, err = c.promptYesNo(parsed.lang,
-			"安装后发送测试消息，确认飞书接收人可用？[Y/n]: ",
-			"Send a post-install test message to verify the Feishu recipient? [Y/n]: ", true)
+			"安装前发送测试消息，确认飞书接收人可用？[Y/n]: ",
+			"Send a test message before installation to verify the Feishu recipient? [Y/n]: ", true)
 	} else {
 		approved, err = c.promptYesNo(parsed.lang,
 			"安装后向已配置接收平台额外发送测试消息？[y/N]: ",

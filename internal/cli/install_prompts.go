@@ -162,9 +162,9 @@ func (c *installCommand) promptFeishuSettings(lang string) (string, error) {
 func (c *installCommand) promptDedupMode(lang string) (string, error) {
 	c.say(c.console.out, lang, "相同告警重复提醒模式:", "Same-alert reminder mode:")
 	return c.promptMenuChoice(lang,
-		"1) 仅一次  2) 每天一次（推荐）  3) 每 N 天一次 [2]:",
-		"1) Once  2) Daily (recommended)  3) Every N days [2]:",
-		"2", "1", "2", "3")
+		"1) 仅一次  2) 每天一次  3) 每 N 天一次  4) 按重要程度提醒（推荐） [4]:",
+		"1) Once  2) Daily  3) Every N days  4) By priority (recommended) [4]:",
+		"4", "1", "2", "3", "4")
 }
 
 func (c *installCommand) promptTemporaryFailureChoice(lang string) (string, error) {
@@ -256,7 +256,8 @@ func (c *installCommand) printUsage(configure bool, lang string) {
   --feishu-receive-id OPEN_ID  --time HH:MM
   --host-label NAME            --public-ip IP
   --include-public-ip BOOL     --notify-ok BOOL
-  --notify-upgrade BOOL        --dedup-mode once|daily|interval
+  --notify-upgrade BOOL        --dedup-mode tiered|once|daily|interval
+  --notify-recovery BOOL       --summary-days N
   --dedup-interval-days N      --notify-lang zh|en
   --backend auto|apt|dnf       --allow-best-effort
   --lock-wait SECONDS          runtime-lock barrier, 0..3600 (default 60)

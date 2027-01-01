@@ -168,6 +168,9 @@ func (i *Installer) installFiles(ctx context.Context, plan installPlan, options 
 	if err := installContextError(ctx); err != nil {
 		return "", err
 	}
+	if options.ConfigureOnly {
+		return i.writeSettings(ctx, plan, secret, options.CheckTime != "", b)
+	}
 	payload := options.Payload.withEmbeddedDefaults()
 	for directory, mode := range map[string]fs.FileMode{
 		"/usr/local/sbin":     0o755,
@@ -224,6 +227,10 @@ func (i *Installer) installFiles(ctx context.Context, plan installPlan, options 
 	if err := installContextError(ctx); err != nil {
 		return "", err
 	}
+	return i.writeSettings(ctx, plan, secret, true, b)
+}
+
+func (i *Installer) writeSettings(ctx context.Context, plan installPlan, secret []byte, writeTimer bool, b *backup) (string, error) {
 	storage, err := i.installFeishuCredential(ctx, plan.values["NOTIFY_CHANNELS"], secret)
 	if err != nil {
 		return "", err
@@ -235,8 +242,20 @@ func (i *Installer) installFiles(ctx context.Context, plan installPlan, options 
 	if err := installContextError(ctx); err != nil {
 		return "", err
 	}
+	if err := plan.checkExistingConfig(i.readExistingConfig()); err != nil {
+		return "", err
+	}
+	snapshot := b.snapshots[ConfigPath]
+	snapshot.preserveCurrent = false
+	b.snapshots[ConfigPath] = snapshot
+	if err := b.transaction.syncBackup(b); err != nil {
+		return "", err
+	}
 	if err := i.fs.WriteFileAtomic(ConfigPath, configData, 0o600); err != nil {
 		return "", failure("install config", err)
+	}
+	if !writeTimer {
+		return storage, nil
 	}
 	timerData := []byte(renderTimer(plan.checkTime))
 	if err := installContextError(ctx); err != nil {
@@ -458,7 +477,9 @@ func (i *Installer) installFeishuCredential(ctx context.Context, channels string
 		if commandResultIncomplete(result) || result.Err != nil || result.Code != 0 || len(result.Stdout) == 0 || len(result.Stdout) > 128<<10 {
 			return "", failure("encrypt Feishu App Secret", commandResultError(result))
 		}
-		if err := i.ensureManagedDir(path.Dir(FeishuEncryptedCredPath), 0o700); err != nil {
+		// systemd's credential store is shared with other services. Validate its
+		// ownership and write permissions, setting a mode only on creation.
+		if err := i.ensureDir(path.Dir(FeishuEncryptedCredPath), 0o700); err != nil {
 			return "", failure("create encrypted credential directory", err)
 		}
 		if err := i.fs.WriteFileAtomic(FeishuEncryptedCredPath, result.Stdout, 0o600); err != nil {

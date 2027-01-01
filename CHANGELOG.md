@@ -1,5 +1,50 @@
 # 变更记录
 
+## 3.5.0
+
+### 升级须知 / Upgrade notes
+
+- 可从 3.3.3 直接升级。新安装默认使用分级提醒和简短消息，升级保留已有设置。恢复通知和定期摘要默认关闭。
+  Upgrade directly from 3.3.3. Fresh installs use tiered reminders and concise messages. Upgrades preserve existing preferences. Recovery notices and periodic summaries are off by default.
+- 升级前请备份配置和凭据。3.5.0 写回配置时会增加 `NOTIFY_RECOVERY` 和 `SUMMARY_DAYS`。即使两项均为 0，3.3.3 也无法读取。手动回退时请一并恢复旧版程序、对应配置和凭据。
+  Back up configuration and credentials before upgrading. Version 3.5.0 writes `NOTIFY_RECOVERY` and `SUMMARY_DAYS`. Version 3.3.3 rejects these keys even when both are zero. For a manual downgrade, restore the previous program, configuration and credentials together.
+- 本机菜单和日常命令使用已安装的程序。先升级本机程序再使用新命令。程序损坏或缺失时，可显式使用 `sun.sh --rescue` 下载并验证签名后执行救援。
+  The menu and routine commands use the installed program. Upgrade it before using new commands. If it is missing or damaged, `sun.sh --rescue` downloads and verifies a signed recovery copy.
+
+### 自动更新与检查 / Automatic updates and checks
+
+- 日常检查和线上安装验证使用 `apt-get -s check` 检查依赖，避免与系统补丁安装争抢锁。APT 按架构识别锁定包，已安装的 hold 包可以满足依赖。
+  Routine checks and live installation tests use `apt-get -s check` to avoid competing with package installation for locks. APT checks retain package architecture and recognize installed held dependencies.
+- 已有 DNF4 配置且持久启用 `dnf-automatic-install.timer` 时，安装和升级会沿用该定时器，避免彻底卸载后失去自动安装能力。修复 DNF5 仅剩历史备份时重装后无法恢复原策略的问题。
+  Hosts with an existing DNF4 configuration and a persistently enabled `dnf-automatic-install.timer` keep that timer across installation and upgrades, so updates can still be installed after purge. DNF5 reinstalls preserve the original policy when only historical backups remain.
+- DNF4 将安全公告与实际更新候选匹配，区分已安装内核、锁定更新和不完整的查询。自检同时核实 SUN 定时器已启用且正在运行。检查不完整时不会发送正常通知。
+  DNF4 matches advisories to upgrade candidates and distinguishes installed kernels, blocked updates and incomplete queries. Diagnostics verify that the SUN timer is enabled and active. Incomplete checks no longer send an all-clear.
+
+### 状态与提醒 / Status and notifications
+
+- 用 `status`、`status --json` 或菜单 S 查看最近检查、连续失败和分渠道投递记录。支持可读的检查预览，`test --channel telegram` 和 `test --channel feishu` 可单独测试一个目标。
+  Use `status`, `status --json` or menu S to inspect recent checks, consecutive failures and per-channel delivery history. Check previews are easier to read. Use `test --channel telegram` or `test --channel feishu` to test one destination.
+- 每个接收目标对同一 SUN 版本只提醒一次，长期告警去重期间也能收到新版本提示。恢复通知只发给收到过相应告警的接收人。定时检查按需获取公网 IP。
+  Each destination gets one notice per SUN release even when recurring alerts are suppressed. Recovery messages go only to recipients of the original alert. Scheduled checks look up the public IP only when needed.
+- 修正重启建议、长消息遗漏版本提示、损坏记录引起的重复摘要、检查时间与结果、单渠道测试错误分类和菜单帮助。测试消息明确标记为模拟并独立去重。
+  Corrects reboot advice, missing version notices in long alerts, repeated summaries after history corruption, check timestamps and results, single-channel errors and menu help. Simulated test messages are labeled and deduplicated separately.
+
+### 安装与恢复 / Installation and recovery
+
+- 安装器持锁恢复中断事务后再读取配置，保留未明确修改的渠道、凭据和旧版 Telegram 提醒设置。检测到主配置被并发修改时中止，避免覆盖管理员编辑。
+  The installer recovers interrupted transactions under lock before reading configuration. It preserves unchanged channels, credentials and legacy Telegram settings, and stops if an administrator edits the configuration concurrently.
+- 配置通知时保留自动更新策略和定时器状态，回滚只涉及通知资源和明确修改的时间设置。即使 SUN 文件回滚失败，也会独立尝试恢复系统自动更新。修复 Fedora 目录别名回滚和无关备份被误删的问题。
+  Notification edits preserve automatic update policy and timer state. Rollback covers only notification resources and explicit schedule changes. Restoration of system updates is attempted independently if SUN file recovery fails. Fixes rollback on Fedora directory aliases and protects unrelated backups.
+- APT 和 DNF 保留原策略，内容相同时跳过重写和额外备份。DNF 配置保留访问限制，读写统一以 4 MiB 为限。卸载只恢复 SUN 专属备份，保留共享凭据目录权限。
+  APT and DNF retain policy baselines and skip redundant writes and backups. DNF configuration retains access restrictions and uses a 4 MiB read/write limit. Purge restores only SUN backups. Shared credential directories retain their permissions.
+- 引导脚本保留相对路径、核验版本索引并拒绝隐式降级。内置升级可显式传递 `--allow-best-effort`，仅在实际升级提交后请求发送带自检结果的通知。
+  The bootstrap preserves relative paths, validates version manifests and prevents implicit downgrades. Built-in upgrades accept explicit `--allow-best-effort`. Only committed version increases request a notice with the actual self-check result.
+
+### 构建与验证 / Build and verification
+
+- 构建和 CI 统一使用 Go 1.26.12。无法读取差异时运行完整 CI。逐文件检查 Shell 语法，隔离多架构测试状态并校验版本和退出码。支持的历史归档按各自版本核对文件清单。
+  Builds and CI use Go 1.26.12. CI runs the full suite when the diff is unavailable, checks each shell script separately and verifies version output and exit status with isolated state on each architecture. Supported historical archives use version-specific file lists.
+
 ## 3.3.3
 
 - 修复 APT 周期更新总开关漏检：受管配置明确启用 `APT::Periodic::Enable`，安装提交前检查实际生效的

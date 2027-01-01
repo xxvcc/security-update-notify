@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/xxvcc/security-update-notify/internal/filetrust"
+	"github.com/xxvcc/security-update-notify/internal/osrel"
+	"github.com/xxvcc/security-update-notify/internal/version"
 )
 
 // New constructs an installer. Zero dependencies select the real host
@@ -87,27 +90,39 @@ func (i *Installer) Install(ctx context.Context, options Options) (result Result
 		return Result{}, err
 	}
 
+	var promptConfig []byte
+	var promptExists bool
+	prompted := options.BeforePrepare != nil
+	if prompted {
+		promptConfig, promptExists, err = i.readExistingConfig()
+		if err != nil {
+			return Result{}, err
+		}
+		wait := options.LockWait
+		if err := options.BeforePrepare(ctx, &options); err != nil {
+			return Result{}, err
+		}
+		options.LockWait = wait
+		if err := installContextError(ctx); err != nil {
+			return Result{}, err
+		}
+	}
+
 	plan, err := i.prepare(ctx, options)
 	if err != nil {
 		return Result{}, err
 	}
-	if _, err := i.validateLogrotateDirectory(); err != nil {
-		return Result{}, err
+	if prompted {
+		if err := plan.checkExistingConfig(promptConfig, promptExists, nil); err != nil {
+			return Result{}, err
+		}
+	}
+	if !options.ConfigureOnly {
+		if _, err := i.validateLogrotateDirectory(); err != nil {
+			return Result{}, err
+		}
 	}
 	if err := i.requireSystemd(); err != nil {
-		return Result{}, err
-	}
-	private, err := i.snapshotPrivateCredentials()
-	if err != nil {
-		return Result{}, err
-	}
-	defer func() {
-		for _, snapshot := range private {
-			zeroBytes(snapshot.data)
-		}
-	}()
-	timer, err := i.snapshotTimer(ctx)
-	if err != nil {
 		return Result{}, err
 	}
 	var automaticUnits []unitSnapshot
@@ -123,12 +138,58 @@ func (i *Installer) Install(ctx context.Context, options Options) (result Result
 		}
 	}()
 	previousVersion := i.currentInstalledVersion(ctx, runtimeLock)
-	b, err := i.createBackup()
+	if err := i.checkInstallIntent(options, plan, previousVersion); err != nil {
+		return Result{}, err
+	}
+	// Configuration can validate the recipient under both locks before
+	// creating any backups or pausing the timer. A full installation needs
+	// the package prerequisites first, so it preflights inside the transaction.
+	var credentialSecret []byte
+	defer func() { zeroBytes(credentialSecret) }()
+	scope := plan.profile.Engine
+	if options.ConfigureOnly {
+		scope = scopeConfigure
+		if options.CheckTime != "" {
+			scope = scopeConfigureTimer
+		}
+		credentialSecret, err = i.preflightNotifications(ctx, options, &plan)
+		if err != nil {
+			return Result{}, err
+		}
+		if err := installContextError(ctx); err != nil {
+			return Result{}, err
+		}
+	} else if scope == scopeLegacy {
+		return Result{}, invalid("missing automatic-update engine")
+	}
+	// A manual edit can bypass both SUN locks while we wait for the runtime
+	// or a recipient confirmation. Reject a stale plan before taking backups.
+	if err := plan.checkExistingConfig(i.readExistingConfig()); err != nil {
+		return Result{}, err
+	}
+	private, err := i.snapshotPrivateCredentials()
 	if err != nil {
 		return Result{}, err
 	}
-	aptConfigOriginallyAbsent := plan.backend == "apt" && !b.snapshots[aptPeriodicPath].exists
-	dnfConfigOriginallyAbsent := plan.backend == "dnf" && !b.snapshots[dnfAutomaticPath].exists
+	defer func() {
+		for _, snapshot := range private {
+			zeroBytes(snapshot.data)
+		}
+	}()
+	timer, err := i.snapshotTimer(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	b, err := i.createScopedBackup(scope)
+	if err != nil {
+		return Result{}, err
+	}
+	// Until we actually start replacing the config, even crash recovery must
+	// leave an operator's edits made during package setup or preflight alone.
+	snapshot := b.snapshots[ConfigPath]
+	snapshot.preserveCurrent = true
+	b.snapshots[ConfigPath] = snapshot
+	b.skipDependencyCapturePath[ConfigPath] = true
 	tx, err := i.beginTransaction(b, private, timer)
 	if err != nil {
 		return Result{}, err
@@ -166,25 +227,140 @@ func (i *Installer) Install(ctx context.Context, options Options) (result Result
 	if err := installContextError(ctx); err != nil {
 		return Result{}, err
 	}
-	if err := i.quiesceExisting(ctx, plan.upgrade); err != nil {
+	if err := i.quiesceExisting(ctx, plan.upgrade, options.ConfigureOnly, timer); err != nil {
 		return Result{}, err
 	}
 	if err := installContextError(ctx); err != nil {
 		return Result{}, err
 	}
-	if plan.backend == "apt" {
+	if !options.ConfigureOnly {
+		// A newly installed dependency may preset every timer. Only preserve an
+		// install timer from an existing DNF4 setup, not a fresh vendor preset.
+		existingDNF4 := plan.profile.Engine == osrel.EngineDNF4 && b.snapshots[dnfAutomaticPath].exists
+		if err := i.prepareBackend(ctx, plan, options, b, tx); err != nil {
+			return Result{}, err
+		}
+		automaticUnits, err = i.snapshotAutomaticUnits(ctx, plan)
+		if err != nil {
+			return Result{}, err
+		}
+		if err := tx.captureAutomaticUnits(automaticUnits); err != nil {
+			return Result{}, err
+		}
+		if existingDNF4 {
+			plan.preserveDNF4InstallTimer(automaticUnits)
+		}
+		credentialSecret, err = i.preflightNotifications(ctx, options, &plan)
+		if err != nil {
+			return Result{}, err
+		}
+	}
+	if err := i.markChangedDeliveryTargets(ctx, b, plan); err != nil {
+		return Result{}, err
+	}
+
+	storage, err := i.installFiles(ctx, plan, options, credentialSecret, b)
+	if err != nil {
+		return Result{}, err
+	}
+	if !options.ConfigureOnly {
+		if err := i.verifyBackendPolicyFile(ctx, plan); err != nil {
+			return Result{}, err
+		}
+	}
+	// Adding or removing a credential drop-in also requires a daemon reload
+	// when the timer itself was not rewritten.
+	if scope != scopeConfigure || b.snapshots[FeishuCredentialDropIn].exists || storage == "encrypted" {
+		if err := i.requiredCommandContext(ctx, "reload systemd", Command{Name: "systemctl", Args: []string{"daemon-reload"}, Timeout: 30 * time.Second}); err != nil {
+			return Result{}, err
+		}
+	}
+	postInstallTest, postInstallDoctor, err := i.activateAndVerify(ctx, plan, options, timer, automaticUnits, runtimeLock)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := installContextError(ctx); err != nil {
+		return Result{}, err
+	}
+	noRollback, err := tx.finish(transactionStateCommit)
+	if noRollback {
+		transactionActive = false
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	// No external success event is allowed while rollback is still possible.
+	if plan.upgrade && plan.values["NOTIFY_UPGRADE"] == "1" && !options.ConfigureOnly {
+		i.notifyCommittedUpgrade(ctx, previousVersion, postInstallDoctor, runtimeLock)
+	}
+	var warnings []string
+	if !options.ConfigureOnly {
+		if warning := i.installCommandAlias(); warning != "" {
+			warnings = append(warnings, warning)
+		}
+	}
+	return Result{
+		Upgrade: plan.upgrade, Backend: plan.backend, SupportTier: plan.supportTier,
+		PreviousVersion: previousVersion, BackupDir: b.dir, CredentialStorage: storage,
+		PostInstallTest: postInstallTest, PostInstallDoctor: postInstallDoctor,
+		Warnings: warnings,
+	}, nil
+}
+
+// The hook may edit or replace its own secret buffer. Preserve the caller's
+// input and never rewrite an existing credential just because we read it.
+func (i *Installer) preflightNotifications(ctx context.Context, options Options, plan *installPlan) ([]byte, error) {
+	if options.Preflight == nil {
+		return bytes.Clone(options.FeishuSecret), nil
+	}
+	var baseline []byte
+	if channelSelected(plan.values["NOTIFY_CHANNELS"], "feishu") {
+		baseline = options.FeishuSecret
+		if len(baseline) == 0 {
+			var err error
+			baseline, err = i.loadFeishuSecret(ctx)
+			if err != nil {
+				return nil, err
+			}
+			defer zeroBytes(baseline)
+		}
+	}
+	prepared := Prepared{
+		Config: cloneConfig(plan.values), CheckTime: plan.checkTime, Backend: plan.backend,
+		Upgrade: plan.upgrade, FeishuSecret: bytes.Clone(baseline), ExistingSetup: plan.existingConfig,
+	}
+	// Capture the original buffer now and any replacement on return.
+	defer zeroBytes(prepared.FeishuSecret)
+	defer func() { zeroBytes(prepared.FeishuSecret) }()
+	if err := options.Preflight(ctx, &prepared); err != nil {
+		return nil, err
+	}
+	if err := applyPreparedConfig(plan, &prepared); err != nil {
+		return nil, err
+	}
+	if bytes.Equal(prepared.FeishuSecret, baseline) {
+		return bytes.Clone(options.FeishuSecret), nil
+	}
+	if err := validateSecret(prepared.FeishuSecret); err != nil {
+		return nil, err
+	}
+	return bytes.Clone(prepared.FeishuSecret), nil
+}
+
+func (i *Installer) prepareBackend(ctx context.Context, plan installPlan, options Options, b *backup, tx *installTransaction) error {
+	p, err := policyForEngine(plan.profile.Engine)
+	if err != nil {
+		return err
+	}
+	if p.backend == "apt" {
 		if err := i.migrateAPTMetadata(b); err != nil {
-			return Result{}, err
+			return err
 		}
 	}
-	if aptConfigOriginallyAbsent {
-		if err := i.recordAPTAbsentBaseline(); err != nil {
-			return Result{}, err
-		}
-	}
-	if dnfConfigOriginallyAbsent {
-		if err := i.recordDNFAbsentBaseline(plan); err != nil {
-			return Result{}, err
+	originallyAbsent := !b.snapshots[p.current].exists
+	if originallyAbsent {
+		if err := i.recordAbsentBaseline(p); err != nil {
+			return err
 		}
 	}
 	packageInstallAttempted := false
@@ -194,160 +370,27 @@ func (i *Installer) Install(ctx context.Context, options Options) (result Result
 			return tx.markDependencyMutation(b, plan)
 		})
 	}
-	var dependencyProofErr error
+	// The package transaction is retained, even on partial failure. Preserve
+	// every new default before a later SUN error can initiate rollback.
+	var proofErr error
 	if packageInstallAttempted {
-		switch {
-		case aptConfigOriginallyAbsent:
-			dependencyProofErr = i.recordAPTDependencyProof()
-		case dnfConfigOriginallyAbsent:
-			dependencyProofErr = i.recordDNF4DependencyProof(plan)
+		if originallyAbsent && p.proof != "" {
+			proofErr = i.recordDependencyProof(p)
 		}
-	}
-	// Package installation is not rolled back. Capture its defaults together
-	// with baseline metadata so a late failure and retry retain the original
-	// host baseline. Recording the marker before package-manager writes also
-	// preserves that baseline across an abrupt process or host failure.
-	if packageInstallAttempted {
-		if err := i.captureDependencyDefaults(b); err != nil {
-			if dependencyErr != nil {
-				if dependencyProofErr != nil {
-					return Result{}, failure("capture partial dependency installation", fmt.Errorf(
-						"dependency installation error: %v; proof error: %v; capture error: %w",
-						dependencyErr, dependencyProofErr, err,
-					))
-				}
-				return Result{}, failure("capture partial dependency installation", fmt.Errorf(
-					"dependency installation error: %v; capture error: %w", dependencyErr, err,
-				))
-			}
-			return Result{}, err
+		if captureErr := i.captureDependencyDefaults(b); captureErr != nil {
+			return failure("capture dependency installation", errors.Join(dependencyErr, proofErr, captureErr))
 		}
 	}
 	if dependencyErr != nil {
-		if dependencyProofErr != nil {
-			return Result{}, failure("preserve partial dependency installation", fmt.Errorf(
-				"dependency installation error: %v; proof error: %w", dependencyErr, dependencyProofErr,
-			))
-		}
-		return Result{}, dependencyErr
+		return errors.Join(dependencyErr, proofErr)
 	}
-	if dependencyProofErr != nil {
-		// A successful retained package transaction is sufficient in-process
-		// provenance to promote its validated default. Do that before reporting
-		// the proof failure so purge cannot leave an enabled distribution timer
-		// without its vendor configuration.
-		var baselineErr error
-		if plan.backend == "apt" {
-			baselineErr = i.persistAPTDependencyBaseline(b, aptConfigOriginallyAbsent, packageInstallAttempted)
-		} else {
-			baselineErr = i.persistDNF4DependencyBaseline(plan, b, dnfConfigOriginallyAbsent)
-		}
-		if baselineErr != nil {
-			return Result{}, failure("preserve dependency installation", fmt.Errorf(
-				"proof error: %v; baseline error: %w", dependencyProofErr, baselineErr,
-			))
-		}
-		return Result{}, failure("preserve dependency installation", dependencyProofErr)
+	// A completed package transaction can establish provenance in this
+	// process even if writing the proof failed. Promote before returning.
+	baselineErr := i.persistDependencyBaseline(p, b, originallyAbsent && packageInstallAttempted)
+	if proofErr != nil || baselineErr != nil {
+		return failure("preserve dependency installation", errors.Join(proofErr, baselineErr))
 	}
-	if plan.backend == "apt" {
-		if err := i.persistAPTDependencyBaseline(b, aptConfigOriginallyAbsent, packageInstallAttempted); err != nil {
-			return Result{}, err
-		}
-	}
-	if err := i.persistDNF4DependencyBaseline(plan, b, dnfConfigOriginallyAbsent); err != nil {
-		return Result{}, err
-	}
-	if err := i.verifyBackendCommands(ctx, plan); err != nil {
-		return Result{}, err
-	}
-	automaticUnits, err = i.snapshotAutomaticUnits(ctx, plan)
-	if err != nil {
-		return Result{}, err
-	}
-	if err := tx.captureAutomaticUnits(automaticUnits); err != nil {
-		return Result{}, err
-	}
-	credentialSecret := bytes.Clone(options.FeishuSecret)
-	defer func() { zeroBytes(credentialSecret) }()
-
-	if options.Preflight != nil {
-		var preflightSecret []byte
-		if channelSelected(plan.values["NOTIFY_CHANNELS"], "feishu") {
-			if len(options.FeishuSecret) > 0 {
-				preflightSecret = bytes.Clone(options.FeishuSecret)
-			} else {
-				preflightSecret, err = i.loadFeishuSecret(ctx)
-				if err != nil {
-					return Result{}, err
-				}
-			}
-		}
-		prepared := Prepared{
-			Config: cloneConfig(plan.values), CheckTime: plan.checkTime, Backend: plan.backend,
-			Upgrade: plan.upgrade, FeishuSecret: preflightSecret, ExistingSetup: plan.existingConfig,
-		}
-		preflightErr := func() error {
-			baselineSecret := bytes.Clone(preflightSecret)
-			defer zeroBytes(baselineSecret)
-			defer zeroBytes(preflightSecret)
-			defer func() { zeroBytes(prepared.FeishuSecret) }()
-			if err := options.Preflight(ctx, &prepared); err != nil {
-				return err
-			}
-			if err := applyPreparedConfig(&plan, &prepared); err != nil {
-				return err
-			}
-			if !bytes.Equal(prepared.FeishuSecret, baselineSecret) {
-				if err := validateSecret(prepared.FeishuSecret); err != nil {
-					return err
-				}
-				zeroBytes(credentialSecret)
-				credentialSecret = bytes.Clone(prepared.FeishuSecret)
-			}
-			return nil
-		}()
-		if preflightErr != nil {
-			return Result{}, preflightErr
-		}
-	}
-	if err := i.snapshotChangedDeliveryTargets(b, plan); err != nil {
-		return Result{}, err
-	}
-	if err := i.markChangedDeliveryTargets(ctx, plan); err != nil {
-		return Result{}, err
-	}
-
-	storage, err := i.installFiles(ctx, plan, options, credentialSecret, b)
-	if err != nil {
-		return Result{}, err
-	}
-	if err := i.verifyBackendPolicyFile(ctx, plan); err != nil {
-		return Result{}, err
-	}
-	postInstallTest, postInstallDoctor, err := i.activateAndVerify(ctx, plan, options, previousVersion, automaticUnits, runtimeLock)
-	if err != nil {
-		return Result{}, err
-	}
-	if err := installContextError(ctx); err != nil {
-		return Result{}, err
-	}
-	finalized, err := tx.finish(transactionStateCommit)
-	if finalized {
-		transactionActive = false
-	}
-	if err != nil {
-		return Result{}, err
-	}
-	var warnings []string
-	if warning := i.installCommandAlias(); warning != "" {
-		warnings = append(warnings, warning)
-	}
-	return Result{
-		Upgrade: plan.upgrade, Backend: plan.backend, SupportTier: plan.supportTier,
-		PreviousVersion: previousVersion, BackupDir: b.dir, CredentialStorage: storage,
-		PostInstallTest: postInstallTest, PostInstallDoctor: postInstallDoctor,
-		Warnings: warnings,
-	}, nil
+	return i.verifyBackendCommands(ctx, plan)
 }
 
 func installContextError(ctx context.Context) error {
@@ -377,21 +420,19 @@ func targetPendingPath(channel string) string {
 	return FeishuTargetPendingPath
 }
 
-func (i *Installer) snapshotChangedDeliveryTargets(b *backup, plan installPlan) error {
-	for _, channel := range changedDeliveryTargetChannels(plan) {
+func (i *Installer) markChangedDeliveryTargets(ctx context.Context, b *backup, plan installPlan) error {
+	channels := changedDeliveryTargetChannels(plan)
+	if len(channels) == 0 {
+		return nil
+	}
+	// Every changed channel must be recoverable before publishing the
+	// first pending marker.
+	for _, channel := range channels {
 		for _, statePath := range deliveryStatePaths(channel) {
 			if err := i.snapshotAdditionalPath(b, statePath); err != nil {
 				return err
 			}
 		}
-	}
-	return nil
-}
-
-func (i *Installer) markChangedDeliveryTargets(ctx context.Context, plan installPlan) error {
-	channels := changedDeliveryTargetChannels(plan)
-	if len(channels) == 0 {
-		return nil
 	}
 	if err := i.ensureManagedDir(StateDirPath, 0o750); err != nil {
 		return failure("prepare delivery target state", err)
@@ -407,50 +448,76 @@ func (i *Installer) markChangedDeliveryTargets(ctx context.Context, plan install
 	return nil
 }
 
-func (i *Installer) activateAndVerify(ctx context.Context, plan installPlan, options Options, previousVersion string, automaticUnits []unitSnapshot, runtimeLock *HeldLock) (*CommandResult, *CommandResult, error) {
-	if err := i.requiredCommandContext(ctx, "reload systemd", Command{Name: "systemctl", Args: []string{"daemon-reload"}, Timeout: 30 * time.Second}); err != nil {
-		return nil, nil, err
+// The install variant applies updates even when the original automatic.conf
+// says apply_updates=no. Keep that timer across purge without inventing an
+// original timer state from the restored file. Leave journal order unchanged.
+func (plan *installPlan) preserveDNF4InstallTimer(units []unitSnapshot) {
+	const install = "dnf-automatic-install.timer"
+	for _, unit := range units {
+		if unit.name != install || unit.enablement != "enabled" {
+			continue
+		}
+		profile := &plan.profile
+		if index := slices.Index(profile.AutomaticTimerVariants, install); index >= 0 {
+			profile.AutomaticTimerVariants = slices.Clone(profile.AutomaticTimerVariants)
+			profile.AutomaticTimerVariants[index] = profile.AutomaticTimer
+			profile.AutomaticTimer = install
+			profile.AutomaticService = "dnf-automatic-install.service"
+		}
+		return
 	}
+}
+
+func (i *Installer) enableAndVerifyUnits(ctx context.Context, plan installPlan, options Options, automaticUnits []unitSnapshot, runtimeLock *HeldLock) error {
 	automaticTimer := plan.profile.AutomaticTimer
 	if automaticTimer == "" {
-		return nil, nil, failure("enable automatic-update timer", errors.New("distribution profile does not define a timer"))
+		return failure("enable automatic-update timer", errors.New("distribution profile does not define a timer"))
 	}
 	if err := i.disableAutomaticTimerVariants(ctx, plan, automaticUnits); err != nil {
-		return nil, nil, err
+		return err
 	}
 	if plan.backend == "apt" {
 		if err := i.requiredCommandContext(ctx, "enable automatic-update timers", Command{Name: "systemctl", Args: []string{"enable", "--now", "apt-daily.timer", automaticTimer}, Timeout: 30 * time.Second}); err != nil {
-			return nil, nil, err
+			return err
 		}
 		_ = i.runner.Run(ctx, Command{Name: "systemctl", Args: []string{"enable", "--now", "unattended-upgrades.service"}, Timeout: 30 * time.Second})
 	} else {
 		if err := i.requiredCommandContext(ctx, "enable automatic-update timer", Command{Name: "systemctl", Args: []string{"enable", "--now", automaticTimer}, Timeout: 30 * time.Second}); err != nil {
-			return nil, nil, err
+			return err
 		}
 	}
 	enablement := i.runner.Run(ctx, Command{Name: "systemctl", Args: []string{"is-enabled", automaticTimer}, Timeout: 30 * time.Second})
 	if commandResultIncomplete(enablement) || enablement.Err != nil || enablement.Code != 0 {
-		return nil, nil, failure("verify automatic-update timer", commandResultError(enablement))
+		return failure("verify automatic-update timer", commandResultError(enablement))
 	}
 	state := strings.TrimSpace(string(enablement.Stdout))
 	if state != "enabled" && state != "enabled-runtime" {
-		return nil, nil, failure("verify automatic-update timer", fmt.Errorf(
+		return failure("verify automatic-update timer", fmt.Errorf(
 			"%s has enablement state %q; want enabled or enabled-runtime", automaticTimer, state))
 	}
 	if !options.SkipPostInstallCheck {
 		command, err := commandWithRuntimeLock(Command{Name: BinaryPath, Args: []string{"--version"}, Timeout: 30 * time.Second}, runtimeLock)
 		if err != nil {
-			return nil, nil, failure("verify installed runtime", err)
+			return failure("verify installed runtime", err)
 		}
 		if err := i.requiredCommandContext(ctx, "verify installed runtime", command); err != nil {
-			return nil, nil, err
+			return err
 		}
 		if !i.runner.LookPath("systemd-analyze") {
-			return nil, nil, failure("verify systemd units", errors.New("systemd-analyze is required"))
+			return failure("verify systemd units", errors.New("systemd-analyze is required"))
 		}
 		if err := i.requiredCommandContext(ctx, "verify systemd units", Command{
 			Name: "systemd-analyze", Args: []string{"verify", ServicePath, TimerPath}, Timeout: 30 * time.Second,
 		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (i *Installer) activateAndVerify(ctx context.Context, plan installPlan, options Options, timer timerSnapshot, automaticUnits []unitSnapshot, runtimeLock *HeldLock) (*CommandResult, *CommandResult, error) {
+	if !options.ConfigureOnly {
+		if err := i.enableAndVerifyUnits(ctx, plan, options, automaticUnits, runtimeLock); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -465,11 +532,19 @@ func (i *Installer) activateAndVerify(ctx context.Context, plan installPlan, opt
 		result := i.runner.Run(ctx, command)
 		postInstallTest = &result
 	}
-	if err := i.fs.Remove(RuntimeTimerLink); err != nil {
-		return postInstallTest, nil, failure("remove stale runtime timer link", err)
-	}
-	if err := i.requiredCommandContext(ctx, "enable project timer", Command{Name: "systemctl", Args: []string{"enable", "--now", "security-update-notify.timer"}, Timeout: 30 * time.Second}); err != nil {
-		return postInstallTest, nil, err
+	if options.ConfigureOnly {
+		if timer.active {
+			if err := i.requiredCommandContext(ctx, "resume project timer", Command{Name: "systemctl", Args: []string{"start", "security-update-notify.timer"}, Timeout: 30 * time.Second}); err != nil {
+				return postInstallTest, nil, err
+			}
+		}
+	} else {
+		if err := i.fs.Remove(RuntimeTimerLink); err != nil {
+			return postInstallTest, nil, failure("remove stale runtime timer link", err)
+		}
+		if err := i.requiredCommandContext(ctx, "enable project timer", Command{Name: "systemctl", Args: []string{"enable", "--now", "security-update-notify.timer"}, Timeout: 30 * time.Second}); err != nil {
+			return postInstallTest, nil, err
+		}
 	}
 	var postInstallDoctor *CommandResult
 	if !options.SkipPostInstallCheck {
@@ -490,18 +565,58 @@ func (i *Installer) activateAndVerify(ctx context.Context, plan installPlan, opt
 	}); err != nil {
 		return postInstallTest, postInstallDoctor, err
 	}
-	if plan.upgrade && plan.values["NOTIFY_UPGRADE"] == "1" {
-		newVersion := i.currentInstalledVersion(ctx, runtimeLock)
-		command, lockErr := commandWithRuntimeLock(Command{
-			Name:    BinaryPath,
-			Args:    []string{"--notify-upgrade-event", "--upgrade-from", previousVersion, "--upgrade-to", newVersion},
-			Timeout: 2 * time.Minute,
-		}, runtimeLock)
-		if lockErr == nil {
-			_ = i.runner.Run(ctx, command)
+	return postInstallTest, postInstallDoctor, nil
+}
+
+// Compare against the installation seen after recovery, with both locks held.
+// A configuration request cannot install a different build of the same version.
+func (i *Installer) checkInstallIntent(options Options, plan installPlan, previous string) error {
+	switch {
+	case options.ConfigureOnly && options.UpgradeOnly:
+		return invalid("cannot combine configuration and upgrade")
+	case options.ConfigureOnly:
+		if !plan.existingConfig || previous == "none" || previous == "unknown" {
+			return invalid("configure requires an existing, readable installation")
+		}
+		current, exists, err := i.readTrustedRegularFile(BinaryPath, 256<<20)
+		if err != nil {
+			return failure("verify installed runtime", err)
+		}
+		if !exists || !bytes.Equal(current, options.Payload.Runtime) {
+			return invalid("configure must use the installed runtime; upgrade separately")
+		}
+	case options.UpgradeOnly:
+		order, err := version.Compare(options.RuntimeVersion, previous)
+		if err != nil {
+			return invalid("cannot verify the installed and candidate versions for upgrade")
+		}
+		if order < 0 {
+			return invalid("refusing to downgrade an existing installation")
 		}
 	}
-	return postInstallTest, postInstallDoctor, nil
+	return nil
+}
+
+func (i *Installer) notifyCommittedUpgrade(ctx context.Context, previous string, doctor *CommandResult, runtimeLock *HeldLock) {
+	current := i.currentInstalledVersion(ctx, runtimeLock)
+	if order, err := version.Compare(current, previous); err != nil || order <= 0 {
+		return
+	}
+	check := "skipped"
+	if doctor != nil {
+		check = "passed"
+		if doctor.Code != 0 || doctor.Err != nil || commandResultIncomplete(*doctor) {
+			check = "failed"
+		}
+	}
+	command, err := commandWithRuntimeLock(Command{
+		Name:    BinaryPath,
+		Args:    []string{"--notify-upgrade-event", "--upgrade-from", previous, "--upgrade-to", current, "--upgrade-check", check},
+		Timeout: 2 * time.Minute,
+	}, runtimeLock)
+	if err == nil {
+		_ = i.runner.Run(ctx, command)
+	}
 }
 
 func (i *Installer) currentInstalledVersion(ctx context.Context, runtimeLock *HeldLock) string {
@@ -533,7 +648,7 @@ func (i *Installer) currentInstalledVersion(ctx context.Context, runtimeLock *He
 		return "unknown"
 	}
 	fields := strings.Fields(string(result.Stdout))
-	if len(fields) < 2 || len(fields[1]) > 128 {
+	if len(fields) != 2 || fields[0] != "security-update-notify" || len(fields[1]) > 128 || len(result.Stderr) != 0 {
 		return "unknown"
 	}
 	return fields[1]

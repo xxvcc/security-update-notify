@@ -17,6 +17,7 @@ import (
 	"time"
 
 	configpkg "github.com/xxvcc/security-update-notify/internal/config"
+	"github.com/xxvcc/security-update-notify/internal/dependencyproof"
 	"github.com/xxvcc/security-update-notify/internal/osrel"
 	"github.com/xxvcc/security-update-notify/internal/sysexec"
 	"github.com/xxvcc/security-update-notify/internal/uninstaller"
@@ -2265,11 +2266,11 @@ func TestAPTAutomaticUnitStatesRollBackExactly(t *testing.T) {
 func TestDNF4AutomaticTimerVariantsAreMutuallyExclusive(t *testing.T) {
 	installer, root, runner, _ := setupInstaller(t, "ID=rocky\nVERSION_ID=10.1\n")
 	write(t, root, dnfAutomaticPath, "[commands]\n", 0o644)
-	selected := "dnf-automatic.timer"
+	selected := "dnf-automatic-install.timer"
 	variants := []string{
 		"dnf-automatic-notifyonly.timer",
 		"dnf-automatic-download.timer",
-		"dnf-automatic-install.timer",
+		"dnf-automatic.timer",
 	}
 	for _, unit := range append([]string{selected}, variants...) {
 		runner.setUnitEnablement(unit, "enabled")
@@ -2345,13 +2346,13 @@ func TestDNF4AutomaticTimerVariantDisableFailuresRollBackExactly(t *testing.T) {
 	variants := []string{
 		"dnf-automatic-notifyonly.timer",
 		"dnf-automatic-download.timer",
-		"dnf-automatic-install.timer",
+		"dnf-automatic.timer",
 	}
 	want := map[string]struct {
 		enablement string
 		active     bool
 	}{
-		"dnf-automatic.timer":            {enablement: "disabled", active: false},
+		"dnf-automatic.timer":            {enablement: "enabled", active: true},
 		"dnf-automatic-notifyonly.timer": {enablement: "enabled", active: true},
 		"dnf-automatic-download.timer":   {enablement: "enabled-runtime", active: true},
 		"dnf-automatic-install.timer":    {enablement: "enabled", active: false},
@@ -2640,6 +2641,8 @@ func TestRollbackContinuesAfterIndependentPathFailure(t *testing.T) {
 	write(t, root, TimerPath, renderTimer("08:30"), 0o644)
 	write(t, root, FeishuPlainCredentialPath, "old-secret", 0o600)
 	runner.timerActive = true
+	runner.setUnitEnablement("apt-daily-upgrade.timer", "enabled")
+	runner.activeUnits["apt-daily-upgrade.timer"] = true
 
 	removeErr := errors.New("forced binary rollback removal failure")
 	installer.fs = &failRemoveFS{FileSystem: root, path: BinaryPath, err: removeErr}
@@ -2668,9 +2671,12 @@ func TestRollbackContinuesAfterIndependentPathFailure(t *testing.T) {
 	if runner.timerActive {
 		t.Fatal("project timer was reactivated after an incomplete file rollback")
 	}
-	for _, unit := range []string{"apt-daily.timer", "apt-daily-upgrade.timer", "unattended-upgrades.service"} {
+	if runner.unitEnablement("apt-daily-upgrade.timer") != "enabled" || !runner.activeUnits["apt-daily-upgrade.timer"] {
+		t.Fatal("binary rollback failure disabled the previously active APT upgrade timer")
+	}
+	for _, unit := range []string{"apt-daily.timer", "unattended-upgrades.service"} {
 		if runner.unitEnablement(unit) != "disabled" || runner.activeUnits[unit] {
-			t.Fatalf("automatic unit %s was not contained after incomplete rollback: enablement=%q active=%t",
+			t.Fatalf("previously disabled unit %s was not restored: enablement=%q active=%t",
 				unit, runner.unitEnablement(unit), runner.activeUnits[unit])
 		}
 	}
@@ -2753,7 +2759,7 @@ func TestRollbackUsesOneSystemctlAvailabilityDecision(t *testing.T) {
 	}
 }
 
-func TestRollbackContainsUnitsAfterPartialAutomaticRestore(t *testing.T) {
+func TestRollbackKeepsRestoredUnitsAfterPartialAutomaticRestore(t *testing.T) {
 	installer, _, runner, _ := setupInstaller(t, "ID=rocky\nVERSION_ID=10.1\n")
 	first := unitSnapshot{name: "dnf-automatic-notifyonly.timer", enablement: "enabled", active: true}
 	second := unitSnapshot{name: "dnf-automatic-download.timer", enablement: "enabled-runtime", active: true}
@@ -2771,17 +2777,16 @@ func TestRollbackContainsUnitsAfterPartialAutomaticRestore(t *testing.T) {
 	if !errors.Is(err, firstErr) || !strings.Contains(err.Error(), "project timer was not reactivated") {
 		t.Fatalf("restoreBackup() error = %v, want partial unit failure and containment", err)
 	}
-	for _, unit := range []string{first.name, second.name} {
-		if got, active := runner.unitEnablement(unit), runner.activeUnits[unit]; got != "disabled" || active {
-			t.Fatalf("unit %s escaped incomplete-rollback containment: enablement=%q active=%t", unit, got, active)
-		}
+	if got, active := runner.unitEnablement(first.name), runner.activeUnits[first.name]; got != "disabled" || active {
+		t.Fatalf("failed unit %s unexpectedly active: enablement=%q active=%t", first.name, got, active)
+	}
+	if got, active := runner.unitEnablement(second.name), runner.activeUnits[second.name]; got != second.enablement || !active {
+		t.Fatalf("restored unit %s disabled after sibling failure: enablement=%q active=%t", second.name, got, active)
 	}
 	assertCommandOrder(t, runner.commands,
 		"systemctl enable --runtime "+second.name,
 		"systemctl start "+second.name,
 		"systemctl disable --now security-update-notify.timer",
-		"systemctl disable --now "+first.name,
-		"systemctl disable --now "+second.name,
 	)
 }
 
@@ -2847,7 +2852,7 @@ func TestFailedDependencyInstallRetainsUnsafeTransactionAndFailsClosed(t *testin
 	if got := readFile(t, root, dnfAbsentMarkerPath); got != dnfAbsentMarkerContents {
 		t.Fatalf("partial dependency DNF marker = %q", got)
 	}
-	if got, want := readFile(t, root, dnfDependencyProofPath), string(dnfDependencyProofContents([]byte(vendorConfig))); got != want {
+	if got, want := readFile(t, root, dnfDependencyProofPath), string(dependencyproof.Contents("dnf", []byte(vendorConfig))); got != want {
 		t.Fatalf("partial dependency DNF proof = %q, want %q", got, want)
 	}
 	if info, statErr := root.Lstat(dnfDependencyProofPath); statErr != nil || info.Mode().Perm() != 0o600 {
@@ -3038,7 +3043,7 @@ func TestFailedAPTDependencyInstallRetainsProofAndFailsClosed(t *testing.T) {
 	if got := readFile(t, root, aptAbsentMarkerPath); got != aptAbsentMarkerContents {
 		t.Fatalf("partial dependency APT marker = %q", got)
 	}
-	if got, want := readFile(t, root, aptDependencyProofPath), string(aptDependencyProofContents([]byte(vendorConfig))); got != want {
+	if got, want := readFile(t, root, aptDependencyProofPath), string(dependencyproof.Contents("apt", []byte(vendorConfig))); got != want {
 		t.Fatalf("partial dependency APT proof = %q, want %q", got, want)
 	}
 	if info, statErr := root.Lstat(aptDependencyProofPath); statErr != nil || info.Mode().Perm() != 0o600 {
@@ -3237,8 +3242,8 @@ func TestFreshAPTAbsenceSurvivesManagedUpgradeHistoryAndPurge(t *testing.T) {
 		}
 	}
 	managedTimestamp := aptPeriodicPath + ".security-update-notify.20260726120000.bak"
-	if got := readFile(t, root, managedTimestamp); got != aptPeriodicConfig {
-		t.Fatalf("managed APT timestamp = %q", got)
+	if existsNoErr(root, managedTimestamp) {
+		t.Fatal("unchanged managed APT policy generated a duplicate timestamp")
 	}
 	if existsNoErr(root, aptStableBackupPath) {
 		t.Fatal("managed SUN timestamp was promoted as a vendor baseline")
@@ -3635,6 +3640,49 @@ func TestDNF4RejectsInstalledDependencyWithoutVendorConfiguration(t *testing.T) 
 	}
 }
 
+func TestDNF4InstallTimerSurvivesReinstallAndPurge(t *testing.T) {
+	const (
+		vendor  = "[commands]\nupgrade_type = default\napply_updates = no\n"
+		install = "dnf-automatic-install.timer"
+		main    = "dnf-automatic.timer"
+	)
+	for _, active := range []bool{true, false} {
+		t.Run(fmt.Sprintf("active=%v", active), func(t *testing.T) {
+			i, root, runner, _ := setupInstaller(t, "ID=rocky\nVERSION_ID=9.6\n")
+			write(t, root, dnfAutomaticPath, vendor, 0o644)
+			runner.setUnitEnablement(install, "enabled")
+			runner.activeUnits[install] = active
+			options := telegramOptions()
+			options.SkipPostInstallCheck = true
+			for range 2 {
+				if _, err := i.Install(context.Background(), options); err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(readFile(t, root, dnfAutomaticPath), "upgrade_type = security") {
+					t.Fatal("managed security policy missing")
+				}
+			}
+			if _, err := uninstaller.Uninstall(uninstaller.Options{
+				RootDir: root.Root, PurgeConfig: true, EffectiveUID: func() int { return 0 },
+				RunCommand: func(name string, args ...string) sysexec.Result {
+					r := runner.Run(context.Background(), Command{Name: name, Args: args})
+					return sysexec.Result{Code: r.Code, Err: r.Err, Stderr: string(r.Stderr), Stdout: string(r.Stdout)}
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if readFile(t, root, dnfAutomaticPath) != vendor {
+				t.Fatal("original DNF4 policy not restored")
+			}
+			if runner.unitEnablement(install) != "enabled" || !runner.activeUnits[install] ||
+				runner.unitEnablement(main) != "disabled" || runner.activeUnits[main] ||
+				commandIndex(runner.commands, "systemctl disable --now "+install) >= 0 {
+				t.Fatalf("purge would lose automatic installation: install=%s main=%s", runner.unitEnablement(install), runner.unitEnablement(main))
+			}
+		})
+	}
+}
+
 func TestFreshDNF4DependencyBaselineIsRestoredByPurge(t *testing.T) {
 	installer, root, runner, _ := setupInstaller(t, "ID=rocky\nVERSION_ID=9.6\nPRETTY_NAME='Rocky Linux 9.6'\n")
 	runner.missingPackages["dnf-automatic"] = true
@@ -3808,7 +3856,7 @@ func TestDNF4RetryPromotesProvenVendorConfigWithoutTimestampHistory(t *testing.T
 	// content-bound proof is the only authority for adopting the current file.
 	write(t, root, dnfAutomaticPath, vendor, 0o644)
 	write(t, root, dnfAbsentMarkerPath, dnfAbsentMarkerContents, 0o600)
-	write(t, root, dnfDependencyProofPath, string(dnfDependencyProofContents([]byte(vendor))), 0o600)
+	write(t, root, dnfDependencyProofPath, string(dependencyproof.Contents("dnf", []byte(vendor))), 0o600)
 	options := telegramOptions()
 	options.SkipPostInstallCheck = true
 	if _, err := installer.Install(context.Background(), options); err != nil {
@@ -3834,7 +3882,7 @@ func TestDNF4RetryPromotesProvenVendorConfigWithoutTimestampHistory(t *testing.T
 func TestDNF4RetryRejectsMismatchedDependencyProof(t *testing.T) {
 	installer, root, _, _ := setupInstaller(t, "ID=rocky\nVERSION_ID=9.6\nPRETTY_NAME='Rocky Linux 9.6'\n")
 	vendor := "[commands]\nupgrade_type = default\napply_updates = no\n"
-	proof := string(dnfDependencyProofContents([]byte("[commands]\nupgrade_type = security\napply_updates = yes\n")))
+	proof := string(dependencyproof.Contents("dnf", []byte("[commands]\nupgrade_type = security\napply_updates = yes\n")))
 	write(t, root, dnfAutomaticPath, vendor, 0o644)
 	write(t, root, dnfAbsentMarkerPath, dnfAbsentMarkerContents, 0o600)
 	write(t, root, dnfDependencyProofPath, proof, 0o600)
@@ -3864,7 +3912,7 @@ func TestDNF4ProofPromotionSurvivesLateInstallRollback(t *testing.T) {
 	vendor := "[commands]\nupgrade_type = default\napply_updates = no\n"
 	write(t, root, dnfAutomaticPath, vendor, 0o644)
 	write(t, root, dnfAbsentMarkerPath, dnfAbsentMarkerContents, 0o600)
-	write(t, root, dnfDependencyProofPath, string(dnfDependencyProofContents([]byte(vendor))), 0o600)
+	write(t, root, dnfDependencyProofPath, string(dependencyproof.Contents("dnf", []byte(vendor))), 0o600)
 	runner.failListTimers = true
 	options := telegramOptions()
 	options.SkipPostInstallCheck = true

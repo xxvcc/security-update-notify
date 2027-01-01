@@ -61,6 +61,8 @@ func mainWithSystemdAndReader(ver string, args []string, systemdQuery run.System
 			return configureModeWithReader(ver, args[1:], reader)
 		case "menu":
 			return menuModeWithSystemd(ver, args[1:], systemdQuery)
+		case "status":
+			return statusMode(ver, args[1:], systemdQuery)
 		case "run":
 			return runModeWithSystemd(ver, args[1:], systemdQuery)
 		case "doctor":
@@ -70,7 +72,7 @@ func mainWithSystemdAndReader(ver string, args []string, systemdQuery run.System
 		case "upgrade":
 			return runModeWithSystemd(ver, append([]string{"--upgrade"}, args[1:]...), systemdQuery)
 		case "test":
-			return testMode(ver, args[1:])
+			return testMode(ver, args[1:], systemdQuery)
 		case "uninstall":
 			return uninstallModeWithReader(args[1:], reader)
 		case "version-newer":
@@ -84,18 +86,13 @@ func mainWithSystemdAndReader(ver string, args []string, systemdQuery run.System
 	return runModeWithSystemd(ver, args, systemdQuery)
 }
 
-// runMode 解析运行时 flag 并按模式分发（裸调用 = 运行检查）。
-func runMode(ver string, args []string) int {
-	return runModeWithSystemd(ver, args, nil)
-}
-
 func runModeWithSystemd(ver string, args []string, systemdQuery run.SystemdQuery) int {
 	var f run.DryRunFlags
 	f.Version = ver
 	var doctor, checkUpgrade, selfUpgrade, notifyUpgrade, skipTelegram, skipFeishu, skipNotify bool
 	var upgradeFromSet, upgradeToSet bool
-	var uiLangExplicit bool
-	var uiLang, upgradeFrom, upgradeTo string
+	var uiLangExplicit, allowBestEffort bool
+	var uiLang, upgradeFrom, upgradeTo, upgradeCheck string
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--version":
@@ -131,6 +128,8 @@ func runModeWithSystemd(ver string, args []string, systemdQuery run.SystemdQuery
 			checkUpgrade = true
 		case "--upgrade":
 			selfUpgrade = true
+		case "--allow-best-effort":
+			allowBestEffort = true
 		case "--notify-upgrade-event":
 			notifyUpgrade = true
 		case "--skip-telegram", "--skip-telegram-test":
@@ -162,6 +161,17 @@ func runModeWithSystemd(ver string, args []string, systemdQuery run.SystemdQuery
 				return 2
 			}
 			upgradeToSet = true
+		case "--upgrade-check":
+			var ok bool
+			if upgradeCheck, ok = takeValue(args, &i); !ok {
+				return 2
+			}
+			switch upgradeCheck {
+			case "passed", "failed", "skipped":
+			default:
+				fmt.Fprintln(os.Stderr, "Invalid --upgrade-check (expected passed, failed or skipped)")
+				return 2
+			}
 		case "-h", "--help":
 			usage()
 			return 0
@@ -197,7 +207,7 @@ func runModeWithSystemd(ver string, args []string, systemdQuery run.SystemdQuery
 	default:
 		invalidModeArgs = skipTelegram || skipFeishu || skipNotify || upgradeFromSet || upgradeToSet
 	}
-	if invalidModeArgs {
+	if invalidModeArgs || (allowBestEffort && !selfUpgrade) || (upgradeCheck != "" && !notifyUpgrade) {
 		fmt.Fprintln(os.Stderr, "One or more arguments do not apply to the selected run mode")
 		return 2
 	}
@@ -205,7 +215,7 @@ func runModeWithSystemd(ver string, args []string, systemdQuery run.SystemdQuery
 	// --upgrade / --check-upgrade 在完整配置加载前退出：若未显式 --lang，则从 env 文件预读 NOTIFY_LANG。
 	if selfUpgrade {
 		lang := i18n.Display(uiLang, i18n.PreReadNotifyLang(envFile()))
-		return run.SelfUpgrade(ver, lang, uiLangExplicit)
+		return run.SelfUpgrade(ver, lang, uiLangExplicit, allowBestEffort)
 	}
 	if checkUpgrade {
 		lang := i18n.Display(uiLang, i18n.PreReadNotifyLang(envFile()))
@@ -228,6 +238,9 @@ func runModeWithSystemd(ver string, args []string, systemdQuery run.SystemdQuery
 	cfg, err := config.Load(envFile())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, safeCLIText(err.Error()))
+		if !doctor && !notifyUpgrade {
+			run.RecordConfigFailure(f)
+		}
 		return 2
 	}
 	displayLang := i18n.Display(uiLang, cfg.Get("NOTIFY_LANG"))
@@ -239,7 +252,7 @@ func runModeWithSystemd(ver string, args []string, systemdQuery run.SystemdQuery
 			SkipNotify: skipNotify, EnvPath: envFile(), Systemd: systemdQuery,
 		})
 	case notifyUpgrade:
-		return run.NotifyUpgradeEvent(cfg, ver, upgradeFrom, upgradeTo)
+		return run.NotifyUpgradeEventWithCheck(cfg, ver, upgradeFrom, upgradeTo, upgradeCheck)
 	default:
 		return run.Execute(cfg, f)
 	}
@@ -289,11 +302,13 @@ func usage() {
   security-update-notify install [install options]
   security-update-notify configure notifications [install options]
   security-update-notify menu [--lang zh|en]
+  security-update-notify status [--json] [--lang zh|en]
   security-update-notify run [run flags]
   security-update-notify doctor [doctor flags]
   security-update-notify check-upgrade [--lang zh|en]
-  security-update-notify upgrade [--lang zh|en]
-  security-update-notify test [--send-test] [--simulate-reboot] [--no-dedupe] [--lang zh|en]
+  security-update-notify upgrade [--allow-best-effort] [--lang zh|en]
+  security-update-notify test [--send-test] [--simulate-reboot] [--no-dedupe] [--wait-lock SECONDS] [--lang zh|en]
+  security-update-notify test --channel telegram|feishu [--wait-lock SECONDS] [--lang zh|en]
   security-update-notify uninstall [--purge-config] [--yes] [--lang zh|en]
 
 Run flags:
@@ -302,7 +317,8 @@ Run flags:
 
 Checks OS backend reboot/service-restart state, then sends configured notifications.
 
---wait-lock waits for a concurrent run and exits 75 on timeout. Without it, lock contention is a quiet success.
+--wait-lock waits for a concurrent run and exits 75 on timeout.
+By default, test waits 60 seconds. Scheduled checks quietly skip a busy lock.
 
 Trust helper subcommands:
   version-newer <current> <latest>

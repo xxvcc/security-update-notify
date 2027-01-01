@@ -6,31 +6,48 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/xxvcc/security-update-notify/internal/osrel"
 )
 
-var managedPaths = []string{
-	BinaryPath,
-	ConfigPath,
-	ServicePath,
-	FeishuCredentialDropIn,
-	TimerPath,
-	PersistentTimerLink,
-	RuntimeTimerLink,
-	LogrotatePath,
-	aptPeriodicPath,
-	aptStableBackupPath,
-	aptAbsentMarkerPath,
-	aptLegacyAbsentPath,
-	aptDependencyProofPath,
-	"/etc/apt/apt.conf.d/52unattended-upgrades-security-update-notify",
-	"/etc/needrestart/conf.d/99-security-update-notify-report-only.conf",
-	"/etc/dnf/automatic.conf",
-	"/etc/dnf/automatic.conf.security-update-notify.bak",
-	"/etc/dnf/automatic.conf.security-update-notify.absent.bak",
-	"/etc/dnf/automatic.conf.security-update-notify.dependency-default.bak",
+const (
+	scopeLegacy         = "" // Older journals always cover both backends.
+	scopeConfigure      = "configure"
+	scopeConfigureTimer = "configure-timer"
+)
+
+func configurationScope(scope string) bool {
+	return scope == scopeConfigure || scope == scopeConfigureTimer
+}
+
+// The same allowlist determines both the initial snapshot and the paths
+// required by recovery. A configuration operation never owns the executable,
+// service, timer enablement links or distribution policy.
+func managedPathsFor(scope string) []string {
+	switch scope {
+	case scopeConfigure:
+		return []string{ConfigPath, FeishuCredentialDropIn}
+	case scopeConfigureTimer:
+		return []string{ConfigPath, FeishuCredentialDropIn, TimerPath}
+	case scopeLegacy, osrel.EngineAPT, osrel.EngineDNF4, osrel.EngineDNF5:
+	default:
+		return nil
+	}
+	paths := []string{BinaryPath, ConfigPath, ServicePath, FeishuCredentialDropIn,
+		TimerPath, PersistentTimerLink, RuntimeTimerLink, LogrotatePath}
+	if scope == scopeLegacy || scope == osrel.EngineAPT {
+		paths = append(paths, aptPeriodicPath, aptStableBackupPath, aptAbsentMarkerPath,
+			aptLegacyAbsentPath, aptDependencyProofPath,
+			aptUnattendedPath, needrestartPolicyPath)
+	}
+	if scope == scopeLegacy || scope == osrel.EngineDNF4 || scope == osrel.EngineDNF5 {
+		paths = append(paths, dnfAutomaticPath, dnfStableBackupPath, dnfAbsentMarkerPath, dnfDependencyProofPath)
+	}
+	return paths
 }
 
 type nodeSnapshot struct {
@@ -40,6 +57,7 @@ type nodeSnapshot struct {
 }
 
 type backup struct {
+	scope                     string
 	dir                       string
 	manifest                  []string
 	paths                     []string
@@ -54,7 +72,11 @@ type privateSnapshot struct {
 	data   []byte
 }
 
-func (i *Installer) createBackup() (_ *backup, returnErr error) {
+func (i *Installer) createScopedBackup(scope string) (_ *backup, returnErr error) {
+	paths := managedPathsFor(scope)
+	if len(paths) == 0 {
+		return nil, failure("create backup", fmt.Errorf("unknown transaction scope %q", scope))
+	}
 	if err := i.ensureManagedDir(BackupRoot, 0o700); err != nil {
 		return nil, failure("create backup root", err)
 	}
@@ -90,9 +112,10 @@ func (i *Installer) createBackup() (_ *backup, returnErr error) {
 		}
 	}()
 	b := &backup{
+		scope:                     scope,
 		dir:                       dir,
-		paths:                     append([]string(nil), managedPaths...),
-		snapshots:                 make(map[string]nodeSnapshot, len(managedPaths)),
+		paths:                     paths,
+		snapshots:                 make(map[string]nodeSnapshot, len(paths)),
 		skipDependencyCapturePath: make(map[string]bool),
 	}
 	for _, source := range b.paths {
@@ -127,6 +150,9 @@ func (i *Installer) snapshotAdditionalPath(b *backup, source string) error {
 	if _, tracked := b.snapshots[source]; tracked {
 		return nil
 	}
+	if !validAdditionalPath(b.scope, source) {
+		return failure("snapshot additional path", fmt.Errorf("path outside transaction scope: %s", source))
+	}
 	exists, err := i.exists(source)
 	if err != nil {
 		return failure("inspect additional transaction path", err)
@@ -146,7 +172,7 @@ func (i *Installer) snapshotAdditionalPath(b *backup, source string) error {
 
 func (i *Installer) captureDependencyDefaults(b *backup) error {
 	changed := false
-	for _, source := range managedPaths {
+	for _, source := range managedPathsFor(b.scope) {
 		if b.skipDependencyCapturePath[source] {
 			continue
 		}
@@ -253,23 +279,21 @@ func (i *Installer) pruneBackups(current string) error {
 			}
 			continue
 		}
-		if entry.Name() == "" || entry.Name()[0] < '0' || entry.Name()[0] > '9' {
+		directory := path.Join(BackupRoot, entry.Name())
+		if directory == current || !validTransactionBackupName(entry.Name()) {
 			continue
 		}
-		info, err := i.fs.Lstat(path.Join(BackupRoot, entry.Name()))
+		info, err := i.fs.Lstat(directory)
 		if err != nil {
 			return failure("inspect backup", err)
 		}
-		if info.IsDir() && info.Mode()&fs.ModeSymlink == 0 {
-			directories = append(directories, path.Join(BackupRoot, entry.Name()))
+		if i.validateManagedDir(directory, info, 0o700) == nil && i.matchesBackupManifest(directory) {
+			directories = append(directories, directory)
 		}
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(directories)))
 	keptOthers := 0
 	for _, directory := range directories {
-		if directory == current {
-			continue
-		}
 		if keptOthers < 2 {
 			keptOthers++
 			continue
@@ -279,6 +303,53 @@ func (i *Installer) pruneBackups(current string) error {
 		}
 	}
 	return nil
+}
+
+// A timestamp alone does not establish ownership. Preserve incomplete,
+// unreadable or mixed-use archives, including any with an outstanding journal.
+func (i *Installer) matchesBackupManifest(directory string) bool {
+	data, exists, err := i.readProtectedTransactionFile(path.Join(directory, "manifest"), maxTransactionBytes, 0o600)
+	if err != nil || !exists {
+		return false
+	}
+	// Values distinguish directories from files (including symlink snapshots).
+	allowed := managedPathsFor(scopeLegacy)
+	expected := map[string]bool{"manifest": false}
+	for manifest := string(data); manifest != ""; {
+		name, rest, ok := strings.Cut(manifest, "\n")
+		if !ok {
+			return false
+		}
+		manifest = rest
+		if !slices.Contains(allowed, "/"+name) && !validAdditionalPath(scopeLegacy, "/"+name) {
+			return false
+		}
+		expected[name] = false
+		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+			expected[parent] = true
+		}
+	}
+	pending := []string{""}
+	for len(pending) > 0 {
+		parent := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		entries, err := i.fs.ReadDir(path.Join(directory, parent))
+		if err != nil {
+			return false
+		}
+		for _, entry := range entries {
+			name := path.Join(parent, entry.Name())
+			isDir, listed := expected[name]
+			if !listed || isDir != entry.IsDir() {
+				return false
+			}
+			if isDir {
+				pending = append(pending, name)
+			}
+			delete(expected, name)
+		}
+	}
+	return len(expected) == 0
 }
 
 func (i *Installer) copyNode(source, destination string) error {
@@ -347,7 +418,7 @@ func (i *Installer) preflightRollback(b *backup, private map[string]privateSnaps
 			return fmt.Errorf("rollback snapshot is missing or duplicated: %s", destination)
 		}
 		seen[destination] = true
-		if snapshot.preserveCurrent {
+		if snapshot.preserveCurrent && destination != ConfigPath {
 			if snapshot.exists || destination != aptPeriodicPath && destination != dnfAutomaticPath {
 				return fmt.Errorf("invalid preserve-current rollback snapshot: %s", destination)
 			}
@@ -388,19 +459,22 @@ func (i *Installer) restoreBackup(b *backup, private map[string]privateSnapshot,
 	}
 	var errs []error
 	systemctlAvailable := i.runner.LookPath("systemctl")
-	unitRestoreAllowed := systemctlAvailable
+	configure := configurationScope(b.scope)
 	if !systemctlAvailable {
 		errs = append(errs, failure("rollback", errors.New("systemctl disappeared during the installation transaction")))
+	} else if configure {
+		if err := i.pauseProjectTimer(context.Background(), timer); err != nil {
+			errs = append(errs, err)
+		}
 	} else {
 		if err := i.quiesceForRollback(timer); err != nil {
 			errs = append(errs, err)
-			unitRestoreAllowed = false
 		}
 		if err := i.quiesceAutomaticUnits(automaticUnits); err != nil {
 			errs = append(errs, err)
-			unitRestoreAllowed = false
 		}
 	}
+	failedPaths := make(map[string]bool)
 	for _, destination := range b.paths {
 		snapshot := b.snapshots[destination]
 		if snapshot.preserveCurrent {
@@ -408,13 +482,13 @@ func (i *Installer) restoreBackup(b *backup, private map[string]privateSnapshot,
 		}
 		if err := i.fs.Remove(destination); err != nil {
 			errs = append(errs, failure("remove changed path during rollback: "+destination, err))
-			unitRestoreAllowed = false
+			failedPaths[destination] = true
 			continue
 		}
 		if !snapshot.exists {
 			if err := i.syncExistingDirectory(path.Dir(destination)); err != nil {
 				errs = append(errs, failure("sync removed path during rollback: "+destination, err))
-				unitRestoreAllowed = false
+				failedPaths[destination] = true
 			}
 			continue
 		}
@@ -425,12 +499,12 @@ func (i *Installer) restoreBackup(b *backup, private map[string]privateSnapshot,
 			}
 			if err := i.ensureDir(path.Dir(destination), parentMode); err != nil {
 				errs = append(errs, failure("restore parent directory for "+destination, err))
-				unitRestoreAllowed = false
+				failedPaths[destination] = true
 				continue
 			}
 			if err := i.copyNode(snapshot.backupPath, destination); err != nil {
 				errs = append(errs, failure("restore "+destination, err))
-				unitRestoreAllowed = false
+				failedPaths[destination] = true
 			}
 		}
 	}
@@ -438,45 +512,47 @@ func (i *Installer) restoreBackup(b *backup, private map[string]privateSnapshot,
 		snapshot := private[destination]
 		if err := i.fs.Remove(destination); err != nil {
 			errs = append(errs, failure("remove changed credential during rollback: "+destination, err))
-			unitRestoreAllowed = false
 			continue
 		}
 		if !snapshot.exists {
 			if err := i.syncExistingDirectory(path.Dir(destination)); err != nil {
 				errs = append(errs, failure("sync removed credential during rollback: "+destination, err))
-				unitRestoreAllowed = false
 			}
 			continue
 		}
 		if snapshot.exists {
 			if err := i.fs.MkdirAll(path.Dir(destination), 0o700); err != nil {
 				errs = append(errs, failure("restore credential directory for "+destination, err))
-				unitRestoreAllowed = false
 				continue
 			}
 			if err := i.fs.WriteFileAtomic(destination, snapshot.data, snapshot.mode); err != nil {
 				errs = append(errs, failure("restore credential "+destination, err))
-				unitRestoreAllowed = false
 			}
 		}
 	}
 	if systemctlAvailable {
 		if err := i.requiredCommand("reload systemd after rollback", Command{Name: "systemctl", Args: []string{"daemon-reload"}, Timeout: 30 * time.Second}); err != nil {
 			errs = append(errs, err)
-			unitRestoreAllowed = false
 		}
-		if unitRestoreAllowed {
-			if err := i.restoreAutomaticUnits(automaticUnits); err != nil {
-				errs = append(errs, err)
-				unitRestoreAllowed = false
+		// A failed SUN file or credential must not stop the host's updates.
+		// Gate each distribution unit only on the live policies it uses.
+		var restorable, blocked []unitSnapshot
+		for _, unit := range automaticUnits {
+			if unit.policyRestoreFailed(failedPaths) {
+				blocked = append(blocked, unit)
+			} else {
+				restorable = append(restorable, unit)
 			}
 		}
-		if !unitRestoreAllowed {
-			if err := i.containIncompleteRollback(automaticUnits); err != nil {
+		if err := i.restoreAutomaticUnits(restorable); err != nil {
+			errs = append(errs, err)
+		}
+		if len(errs) != 0 && !configure {
+			if err := i.containIncompleteRollback(blocked); err != nil {
 				errs = append(errs, err)
 			}
 		}
-		if unitRestoreAllowed {
+		if len(errs) == 0 {
 			if err := i.restoreProjectTimer(timer); err != nil {
 				errs = append(errs, err)
 			}
@@ -489,8 +565,8 @@ func (i *Installer) restoreBackup(b *backup, private map[string]privateSnapshot,
 					after.enablement, after.active, timer.enablement, timer.active)))
 			}
 		} else if timer.active || len(automaticUnits) > 0 {
-			errs = append(errs, failure("restore systemd units after rollback", errors.New(
-				"dependent restoration was stopped because an earlier rollback step was incomplete; the project timer was not reactivated")))
+			errs = append(errs, failure("restore project timer after rollback", errors.New(
+				"the project timer was not reactivated because rollback was incomplete")))
 		}
 	}
 	return errors.Join(errs...)

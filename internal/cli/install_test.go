@@ -21,6 +21,7 @@ import (
 
 type fakeInstallerAPI struct {
 	baseConfig     map[string]string
+	recover        func()
 	installCalls   int
 	options        installer.Options
 	preflightInput installer.Prepared
@@ -34,11 +35,22 @@ type fakeInstallerAPI struct {
 }
 
 func (f *fakeInstallerAPI) Install(ctx context.Context, options installer.Options) (installer.Result, error) {
+	if f.recover != nil {
+		f.recover()
+	}
+	if options.BeforePrepare != nil {
+		if err := options.BeforePrepare(ctx, &options); err != nil {
+			return installer.Result{}, err
+		}
+	}
 	f.installCalls++
 	f.options = options
 	f.options.FeishuSecret = bytes.Clone(options.FeishuSecret)
 	f.options.Config = cloneCLIConfig(options.Config)
 	prepared := installer.Prepared{Config: cloneCLIConfig(f.baseConfig), FeishuSecret: bytes.Clone(options.FeishuSecret)}
+	if _, ok := prepared.Config["NOTIFY_CHANNELS"]; !ok {
+		prepared.Config["NOTIFY_CHANNELS"] = "telegram"
+	}
 	for key, value := range options.Config {
 		prepared.Config[key] = value
 	}
@@ -196,19 +208,19 @@ func TestInstallHelpListsSupportedPublicOptionsWithoutTabs(t *testing.T) {
 func TestInstallLockWaitCompatibilityAndFlagOverride(t *testing.T) {
 	t.Setenv("SECURITY_UPDATE_NOTIFY_LOCK_WAIT_SECONDS", "7")
 	command, _, _, _ := newInstallTestCommand(t, nil, "", nil)
-	parsed, err := command.parse(nil)
+	parsed, err := command.parse(nil, false)
 	if err != nil || !parsed.lockWaitSet || parsed.lockWait != 7*time.Second {
 		t.Fatalf("environment lock wait=%v set=%v err=%v", parsed.lockWait, parsed.lockWaitSet, err)
 	}
-	parsed, err = command.parse([]string{"--lock-wait", "0"})
+	parsed, err = command.parse([]string{"--lock-wait", "0"}, false)
 	if err != nil || !parsed.lockWaitSet || parsed.lockWait != 0 {
 		t.Fatalf("flag lock wait=%v set=%v err=%v", parsed.lockWait, parsed.lockWaitSet, err)
 	}
-	if _, err := command.parse([]string{"--lock-wait", "3601"}); err == nil {
+	if _, err := command.parse([]string{"--lock-wait", "3601"}, false); err == nil {
 		t.Fatal("invalid --lock-wait was accepted")
 	}
 	t.Setenv("SECURITY_UPDATE_NOTIFY_LOCK_WAIT_SECONDS", "invalid")
-	parsed, err = command.parse(nil)
+	parsed, err = command.parse(nil, false)
 	if err != nil || parsed.lockWaitSet {
 		t.Fatalf("invalid compatibility environment should fall back to default: %+v err=%v", parsed, err)
 	}
@@ -325,6 +337,241 @@ func TestUnchangedUpgradeSkipsNotificationPreflight(t *testing.T) {
 	}
 	if fake.options.Preflight != nil || len(telegramClient.getMeTokens) != 0 {
 		t.Fatalf("unchanged upgrade created preflight=%v calls=%d", fake.options.Preflight != nil, len(telegramClient.getMeTokens))
+	}
+	if len(fake.options.Config) != 0 {
+		t.Fatal("inherited configuration was supplied as explicit overrides")
+	}
+}
+
+func TestInstallReadsConfigurationAfterRecovery(t *testing.T) {
+	const committed = `CONFIG_VERSION=4
+NOTIFY_CHANNELS=telegram,feishu
+TELEGRAM_BOT_TOKEN=123:test
+TELEGRAM_CHAT_ID=-111
+FEISHU_APP_ID=cli_test
+FEISHU_RECEIVE_ID=ou_recipient
+NOTIFY_LANG=zh
+DEDUP_MODE=daily
+`
+	for _, test := range []struct {
+		name, channels string
+		override, file bool
+	}{
+		{name: "inherit committed channels", channels: "telegram,feishu"},
+		{name: "read explicit env file after recovery", channels: "telegram,feishu", file: true},
+		{name: "remove channel explicitly", channels: "telegram", override: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := writeRuntimeConfig(t, strings.Replace(committed, "telegram,feishu", "telegram", 1))
+			cmd, fake, _, stderr := newInstallTestCommand(t, nil, "", nil)
+			recovered := false
+			fake.recover = func() {
+				if err := os.WriteFile(path, []byte(committed), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				current, err := config.Load(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fake.baseConfig = current.Map()
+				recovered = true
+			}
+			cmd.loadConfig = func(string) (*config.Config, error) {
+				if !recovered {
+					t.Fatal("installation read interrupted configuration before recovery")
+				}
+				return config.Load(path)
+			}
+			args := []string{"--non-interactive", "-y", "--lock-wait", "7"}
+			if test.file {
+				args = append(args, "--notify-lang", "en", "--env-file", path, "--dedup-mode", "once")
+			}
+			if test.override {
+				args = append(args, "--notify-channels", " TELEGRAM ")
+			}
+			if rc := cmd.run(args, false); rc != 0 || fake.installCalls != 1 {
+				t.Fatalf("rc=%d installs=%d stderr=%q", rc, fake.installCalls, stderr.String())
+			}
+			if fake.prepared.Config["NOTIFY_CHANNELS"] != test.channels || fake.options.Preflight != nil {
+				t.Fatalf("channels=%q preflight=%v", fake.prepared.Config["NOTIFY_CHANNELS"], fake.options.Preflight != nil)
+			}
+			if _, got := fake.options.Config["NOTIFY_CHANNELS"]; got != (test.override || test.file) {
+				t.Fatalf("unexpected channel override: %v", got)
+			}
+			if test.file && (fake.options.Config["NOTIFY_LANG"] != "zh" || fake.options.Config["DEDUP_MODE"] != "once") {
+				t.Fatal("argument order around --env-file was not preserved")
+			}
+			if !fake.options.LockWaitSet || fake.options.LockWait != 7*time.Second {
+				t.Fatalf("lost lock wait policy: %v", fake.options.LockWait)
+			}
+		})
+	}
+}
+
+func TestInstallPreservesRequestedOperation(t *testing.T) {
+	for _, test := range []struct {
+		name                             string
+		configure, legacyConfig, upgrade bool
+		from, message                    string
+	}{
+		{name: "reinstall", from: "3.3.4", message: "Installed security-update-notify."},
+		{name: "upgrade", upgrade: true, from: "3.3.3", message: "Upgraded security-update-notify."},
+		{name: "configure", configure: true, from: "3.3.4", message: "Updated notification settings."},
+		{name: "legacy configure", legacyConfig: true, from: "3.3.4", message: "Updated notification settings."},
+		{name: "conflicting operations", configure: true, upgrade: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			marker := ""
+			if test.upgrade {
+				marker = "1"
+			}
+			t.Setenv("SECURITY_UPDATE_NOTIFY_UPGRADE", marker)
+			cmd, fake, out, stderr := newInstallTestCommand(t, map[string]string{
+				"CONFIG_VERSION": "4", "NOTIFY_CHANNELS": "telegram",
+				"TELEGRAM_BOT_TOKEN": "123:test", "TELEGRAM_CHAT_ID": "-111",
+			}, "", nil)
+			cmd.runtimeVersion = "3.3.4"
+			fake.result = installer.Result{Upgrade: true, PreviousVersion: test.from}
+			args := []string{"--lang", "en", "--non-interactive", "--notify-lang", "en"}
+			if test.legacyConfig {
+				args = append(args, "--configure-notifications")
+			}
+			rc := cmd.run(args, test.configure)
+			if test.configure && test.upgrade {
+				if rc != 2 || fake.installCalls != 0 {
+					t.Fatalf("conflict rc=%d installs=%d", rc, fake.installCalls)
+				}
+				return
+			}
+			if rc != 0 || fake.installCalls != 1 || !strings.Contains(out.String(), test.message) {
+				t.Fatalf("rc=%d installs=%d stdout=%q stderr=%q", rc, fake.installCalls, out.String(), stderr.String())
+			}
+			opts := fake.options
+			if opts.RuntimeVersion != cmd.runtimeVersion || opts.ConfigureOnly != (test.configure || test.legacyConfig) || opts.UpgradeOnly != test.upgrade {
+				t.Fatalf("version=%q configure=%v upgrade=%v", opts.RuntimeVersion, opts.ConfigureOnly, opts.UpgradeOnly)
+			}
+		})
+	}
+}
+
+func TestUnversionedTelegramConfigurationIsInherited(t *testing.T) {
+	// Before version 1.5, telegram.env had no CONFIG_VERSION or NOTIFY_CHANNELS.
+	const old = "TELEGRAM_BOT_TOKEN=123:test\nTELEGRAM_CHAT_ID=-111\nNOTIFY_LANG=en\n"
+	for _, tc := range []struct {
+		name, config string
+		configure    bool
+		wantCode     int
+	}{
+		{name: "reinstall", config: old},
+		{name: "configure", config: old, configure: true},
+		{name: "missing credentials", config: "HOST_LABEL=qa\n", configure: true, wantCode: 2},
+		{name: "malformed", config: old + "broken\n", wantCode: 2},
+		{name: "unknown key", config: old + "UNKNOWN=ignored\n", wantCode: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeRuntimeConfig(t, tc.config)
+			cmd, fake, _, stderr := newInstallTestCommand(t, nil, "", nil)
+			cmd.loadConfig = func(string) (*config.Config, error) { return config.Load(path) }
+			rc := cmd.run([]string{"--non-interactive", "--lang", "en", "--summary-days", "30"}, tc.configure)
+			if rc != tc.wantCode {
+				t.Fatalf("exit=%d want %d: %s", rc, tc.wantCode, stderr.String())
+			}
+			if tc.wantCode != 0 {
+				if fake.installCalls != 0 {
+					t.Fatal("invalid configuration reached installation")
+				}
+				return
+			}
+			if fake.options.CheckTime != "" || fake.options.Config["DEDUP_MODE"] != "daily" || fake.options.Preflight != nil {
+				t.Fatalf("unexpected defaults: check time=%q mode=%q preflight=%v", fake.options.CheckTime, fake.options.Config["DEDUP_MODE"], fake.options.Preflight != nil)
+			}
+			for _, key := range []string{"NOTIFY_CHANNELS", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "NOTIFY_LANG"} {
+				if _, changed := fake.options.Config[key]; changed {
+					t.Fatalf("overrode inherited %s", key)
+				}
+			}
+		})
+	}
+}
+
+func TestLegacyChannelMigrationBeforeWizard(t *testing.T) {
+	const legacy = "CONFIG_VERSION=3\nTELEGRAM_BOT_TOKEN=123:test\nTELEGRAM_CHAT_ID=-111\nNOTIFY_LANG=en\nDEDUP_MODE=daily\n"
+	for _, test := range []struct {
+		name, input, extra string
+		args               []string
+		configure          bool
+		wantCode, installs int
+	}{
+		{name: "keep", input: "n\nn\n", configure: true},
+		{name: "change chat", input: "n\ny\n-222\nn\n", configure: true, installs: 1},
+		{name: "upgrade", args: []string{"--non-interactive"}, installs: 1},
+		{name: "explicitly empty", extra: "NOTIFY_CHANNELS=\n", args: []string{"--non-interactive"}, wantCode: 2},
+		{name: "explicitly empty in wizard", extra: "NOTIFY_CHANNELS=\n", configure: true, wantCode: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := writeRuntimeConfig(t, legacy+test.extra)
+			cmd, fake, stdout, stderr := newInstallTestCommand(t, nil, test.input, []string{"123:test"})
+			cmd.loadConfig = func(string) (*config.Config, error) { return config.Load(path) }
+			rc := cmd.run(append([]string{"--lang", "en"}, test.args...), test.configure)
+			if rc != test.wantCode || fake.installCalls != test.installs {
+				t.Fatalf("rc=%d installs=%d stderr=%q", rc, fake.installCalls, stderr.String())
+			}
+			if test.configure && rc == 0 && !strings.Contains(stdout.String(), "Current notification method: telegram") {
+				t.Fatalf("wizard did not default to Telegram: %q", stdout.String())
+			}
+			if _, explicit := fake.options.Config["NOTIFY_CHANNELS"]; explicit {
+				t.Fatal("legacy default became an explicit override")
+			}
+			if test.configure && test.installs > 0 && fake.options.Config["TELEGRAM_CHAT_ID"] != "-222" {
+				t.Fatal("wizard did not save changed chat")
+			}
+		})
+	}
+}
+
+func TestInstallValidatesOnlyChangedNotifications(t *testing.T) {
+	existing := map[string]string{
+		"CONFIG_VERSION": "4", "NOTIFY_CHANNELS": "telegram,feishu",
+		"TELEGRAM_BOT_TOKEN": "123:test", "TELEGRAM_CHAT_ID": "-111",
+		"FEISHU_APP_ID": "cli_test", "FEISHU_RECEIVE_ID": "ou_recipient",
+		"NOTIFY_LANG": "en", "DEDUP_MODE": "daily",
+	}
+	path := writeRuntimeConfig(t, `NOTIFY_CHANNELS=' FEISHU , Telegram '
+TELEGRAM_BOT_TOKEN=123:test
+TELEGRAM_CHAT_ID=-111
+FEISHU_APP_ID=cli_test
+FEISHU_RECEIVE_ID=ou_recipient`)
+	for _, test := range []struct {
+		name, newToken string
+		args           []string
+		telegram       int
+		feishu         int
+		additional     bool
+	}{
+		{name: "same env"},
+		{name: "same token file", args: []string{"--telegram-token-file", "/token"}, newToken: "123:test"},
+		{name: "same bot rotated token", args: []string{"--telegram-token-file", "/token"}, newToken: "123:rotated", telegram: 1},
+		{name: "new chat", args: []string{"--telegram-chat-id", "-222"}, telegram: 1},
+		{name: "new recipient", args: []string{"--feishu-receive-id", "ou_new"}, feishu: 1},
+		{name: "supplied app secret", args: []string{"--feishu-app-secret-file", "/secret"}, feishu: 1},
+		{name: "explicit additional test", args: []string{"--send-test"}, additional: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cmd, fake, _, stderr := newInstallTestCommand(t, existing, "", nil)
+			fake.token, fake.secret = test.newToken, []byte("credential")
+			tg := &fakeTelegramPreflight{}
+			fs := &fakeFeishuPreflight{}
+			cmd.telegram, cmd.feishu = tg, fs
+			args := append([]string{"--non-interactive", "--env-file", path}, test.args...)
+			if rc := cmd.run(args, false); rc != 0 || fake.installCalls != 1 {
+				t.Fatalf("rc=%d installs=%d stderr=%q", rc, fake.installCalls, stderr.String())
+			}
+			if len(tg.getMeTokens) != test.telegram || len(tg.sendChats) != test.telegram ||
+				fs.probes != test.feishu || len(fs.sendIDs) != test.feishu || fake.options.SendTest != test.additional {
+				t.Fatalf("Telegram checks=%d sends=%d Feishu probes=%d sends=%d additional=%v",
+					len(tg.getMeTokens), len(tg.sendChats), fs.probes, len(fs.sendIDs), fake.options.SendTest)
+			}
+		})
 	}
 }
 

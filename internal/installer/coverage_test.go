@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xxvcc/security-update-notify/internal/dependencyproof"
 	"github.com/xxvcc/security-update-notify/internal/osrel"
 )
 
@@ -728,20 +729,22 @@ func TestBaselineAndProvenanceReadsRejectUnsafeMetadata(t *testing.T) {
 		{
 			name: "stable-baseline", path: aptStableBackupPath, contents: "vendor baseline\n",
 			read: func(installer *Installer) (bool, error) {
-				return installer.validBaselineFile(aptStableBackupPath)
+				_, exists, err := installer.readTrustedRegularFile(aptStableBackupPath, 4<<20)
+				return exists, err
 			},
 		},
 		{
 			name: "absence-marker", path: aptAbsentMarkerPath, contents: aptAbsentMarkerContents,
 			read: func(installer *Installer) (bool, error) {
-				return installer.validAPTAbsentMarkerAt(aptAbsentMarkerPath)
+				return installer.validAbsentMarkerAt(aptAbsentMarkerPath, aptAbsentMarkerContents, "apt")
 			},
 		},
 		{
 			name: "dependency-proof", path: aptDependencyProofPath,
-			contents: string(aptDependencyProofContents([]byte("vendor default\n"))),
+			contents: string(dependencyproof.Contents("apt", []byte("vendor default\n"))),
 			read: func(installer *Installer) (bool, error) {
-				return installer.validAPTDependencyProof([]byte("vendor default\n"))
+				p, _ := policyForEngine(osrel.EngineAPT)
+				return installer.validDependencyProof(p, []byte("vendor default\n"))
 			},
 		},
 	}

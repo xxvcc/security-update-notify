@@ -31,12 +31,7 @@ func ParseAPT(in APTInput) RestartState {
 	kexp := firstField2(in.NeedrestartB, "NEEDRESTART-KEXP:")
 	ksta := firstField2(in.NeedrestartB, "NEEDRESTART-KSTA:")
 
-	if kcur != "" && kexp != "" && kcur != kexp {
-		st.RestartAttention = true
-	}
-	if ksta == "2" || ksta == "3" {
-		st.RestartAttention = true
-	}
+	st.KernelAttention = (kcur != "" && kexp != "" && kcur != kexp) || ksta == "2" || ksta == "3"
 	// HasSVCLine：任一 ^NEEDRESTART-SVC: 行即触发关注（与下方用于 signal 的非空 SVC 值列表解耦）。
 	hasSVCLine := false
 	var svcVals []string
@@ -46,9 +41,8 @@ func ParseAPT(in APTInput) RestartState {
 			svcVals = append(svcVals, field2(ln))
 		}
 	}
-	if hasSVCLine {
-		st.RestartAttention = true
-	}
+	st.RestartAttention = st.KernelAttention || hasSVCLine
+	st.kernelOnly = st.KernelAttention && !hasSVCLine
 	// 稳定去重信号：KCUR/KEXP/KSTA + 排序去重的非空 SVC 值，printf 成帧后（命令替换）TrimRight 换行。
 	svcSorted := sortUniqNonEmpty(strings.Join(svcVals, "\n"))
 	framed := fmt.Sprintf("KCUR=%s\nKEXP=%s\nKSTA=%s\n%s\n", kcur, kexp, ksta, svcSorted)

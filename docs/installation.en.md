@@ -4,6 +4,8 @@
 
 This guide is for administrators installing or automating SUN. It covers notification setup, verified first install, the convenient bootstrap, non-interactive options, validation, and upgrades.
 
+On installed hosts, `sun.sh` delegates routine commands to the local program. The installed menu requires 3.2 or later. If you run 3.3.3 or earlier, [upgrade](#upgrade) to 3.5.0 or later before using `status` or `test --channel`. If the program is missing or damaged, `sudo bash -p ./sun.sh --rescue status --json` downloads a copy and requires a valid signature. In rescue mode `version` identifies the downloaded program. Rescue supports `status`, `doctor`, `test` and `uninstall`.
+
 ## Quick start
 
 ### 1. Prepare message notifications
@@ -175,7 +177,7 @@ An explicit version is part of this trust boundary: `latest.json` is an availabi
 
 #### Convenient one-line install (compatibility entry point)
 
-The website-hosted bootstrap downloads the latest signed Release, verifies the `.sha256` file and GPG signature (required by default), then opens the interactive menu:
+On a new host, the bootstrap opens a menu first. Select `1` to download the latest release, verify the `.sha256` file and GPG signature, and start installation. Exiting skips the package download. When a compatible local menu is available, this command opens it.
 
 ```bash
 set -o pipefail
@@ -205,19 +207,21 @@ The installer first asks for a UI language (Chinese or English, default Chinese)
 - Telegram Bot Token / Chat ID; and/or
 - Feishu App ID / hidden App Secret, followed by a recipient choice from the automatic scan;
 - daily check time, default `09:00`;
-- duplicate-alert behavior;
-- whether to send a test message after installation; the first Feishu setup or an app, App Secret, or recipient change defaults to a Feishu-only verification message, which can be skipped with `n`.
+- reminder policy, defaulting to `tiered` on new installations;
+- whether to send a Feishu verification message before committing the first Feishu setup or a change to the app, App Secret, or recipient. The default is yes. Enter `n` to skip it. In other cases, you can choose to test all configured platforms after installation.
 
 To skip the interactive language prompt, pass `--lang zh` or `--lang en`.
 
 Before writing the config, it performs receiving-platform preflight checks:
 
 - Telegram: `getMe` validates the bot token, then `sendMessage` validates the chat ID and permission. Read-only `getMe` makes up to three attempts when it encounters connection resets, timeouts, HTTP 408, 429, or 5xx responses; 429 honors a server `retry_after` capped at 30 seconds. To avoid duplicate messages, `sendMessage` retries only when the server explicitly returns HTTP 429; transport errors, HTTP 408, 5xx responses, and interrupted responses return a temporary failure without an immediate resend. A persistent temporary network failure is not mislabeled as an invalid token and does not clear existing credentials; interactive mode can retry, skip this preflight, or abort, while non-interactive mode fails with exit `75` and rolls back;
-- Feishu: obtains a `tenant_access_token` and scans active employees in the application's directory scope. If an `open_id` was supplied explicitly, it performs only the application-credential preflight. Token and directory operations may retry HTTP 408/429/5xx within bounds; a message POST returns a temporary failure without an immediate resend on HTTP 408 or 5xx. No message is sent during installation preflight.
+- For Feishu, the installer obtains a `tenant_access_token` and scans active employees in the application's directory scope. Supplying an `open_id` explicitly skips the directory scan. Credential checks and directory scans do not send messages. The installer may retry these requests a limited number of times on HTTP 408, 429 or 5xx. A message POST that returns HTTP 408 or 5xx results in a temporary failure without an immediate resend.
 
 Results are limited by the Feishu application's directory data scope. If scanning fails or returns no visible employees, the interactive installer can retry, accept a current-app `open_id` manually, or abort. Non-interactive mode requires `--feishu-receive-id` explicitly.
 
-On the first Feishu setup or after changing the app, App Secret, or recipient, the installer sends a Feishu-only strong verification message by default to confirm that the selected `open_id` is within the bot availability; enter `n` in interactive mode, use `--skip-feishu-test`, or use `--skip-notify-test` to skip it explicitly. Non-interactive mode does not prompt, but performs the same strong verification by default. Strong verification waits up to 60 seconds for the runtime lock and rolls the transaction back on timeout or send failure, so “not sent” cannot be mistaken for success. Explicit `--send-test` additionally tests every configured receiving platform after installation and overrides skip only for that extra send; this extra test is advisory, so failure warns without rolling back the completed core installation or disabling its timer. The standalone `security-update-notify test --send-test` command still reports its own send result through its exit code.
+On the first Feishu setup or after a change to the app, App Secret, or recipient, the installer sends a separate Feishu message before committing the change to verify that the bot can reach the recipient. **It sends this message by default even if you supply an `open_id` explicitly.** Enter `n` to skip it in interactive mode. Non-interactive mode skips the prompt. Use `--skip-feishu-test` or `--skip-notify-test` to skip verification. The installer waits up to 60 seconds by default for the runtime lock and rolls back on timeout or delivery failure.
+
+Explicit `--send-test` additionally tests every configured receiving platform after installation and overrides skip only for that extra send; this extra test is advisory, so failure warns without rolling back the completed core installation or disabling its timer. The standalone `security-update-notify test --send-test` command still reports its own send result through its exit code.
 
 ### 3. Verify
 
@@ -228,6 +232,8 @@ sudo security-update-notify test --simulate-reboot --no-dedupe
 ```
 
 The simulated reboot test only sends a test alert. It does **not** reboot the server.
+
+`test` uses a single configuration snapshot for diagnostics and delivery. It waits up to 60 seconds for the runtime lock by default. With `--wait-lock 0`, a busy lock returns 75 immediately. Use `--no-dedupe` to force a test send. Tests and scheduled checks keep separate delivery records.
 
 ## Non-interactive install
 
@@ -339,9 +345,15 @@ curl -fsSL https://dl.ll.cd/security-update-notify/sun.sh | sudo /bin/bash -p -s
 
 Once SUN is installed you can also run `sudo security-update-notify upgrade` directly. Both the bootstrap and built-in upgrade first read `https://dl.ll.cd/security-update-notify/latest.json` and download the signed assets from that mirror; they fall back to GitHub when the mirror index or complete asset-set transfer is unavailable. The downloaded package still must pass `.sha256` and GPG verification against the embedded pinned fingerprint (fail-closed by default; a missing signature is rejected). The mirror improves transport availability but is not a trust root.
 
-If SUN is already installed, the installer reads `/etc/security-update-notify/telegram.env` and the existing timer time and keeps every setting that was not explicitly overridden. Run `sudo security-update-notify configure notifications` to change receiving platforms, Telegram credentials, the Feishu app, App Secret, or recipient transactionally. Removing a platform deletes its stored credentials; adding or editing one revalidates only that platform. Any failure rolls the whole installer transaction back. Legacy configs without `NOTIFY_CHANNELS` remain `telegram`, and other options not explicitly overridden keep their old values.
+If SUN is already installed, the installer reads `/etc/security-update-notify/telegram.env` and the existing timer time and keeps every setting that was not explicitly overridden. Run `sudo security-update-notify configure notifications` to change receiving platforms, Telegram credentials, the Feishu app, App Secret, or recipient transactionally. Removing a platform deletes its stored credentials; adding or editing one revalidates only that platform. Ordinary failures before commit trigger rollback within the recovery boundaries described below. Legacy configs without `NOTIFY_CHANNELS` keep using `telegram`. Upgrades preserve the existing reminder policy and use `daily` if the old configuration omits `DEDUP_MODE`.
 
 Before upgrading, key files are backed up to `/var/backups/security-update-notify/<timestamp>`, but the Feishu App Secret is not copied there. Ordinary failures and termination signals roll back before exit and restore the SUN timer's pre-install enablement link and active state; after SIGKILL, a crash, or power loss, the next install first recovers any interrupted transaction that is safe to roll back. While trustworthy package-manager state capture is incomplete, the installer does not guess that rollback is safe: it retains the transaction evidence and both install and uninstall fail closed. See [Installation transactions and interruption recovery](operations.en.md#installation-transactions-and-interruption-recovery) for the exact boundary and manual-recovery requirements. A post-upgrade self-check runs by default; use `--notify-upgrade 1` to notify the configured receiving platforms after a successful upgrade. Upgrade notices are best-effort: a notification failure never rolls back a completed upgrade, and the whole dual-send is not retried in a way that would duplicate a successful platform.
+
+The 3.5.0 `sun.sh` validates the installed executable and uses it for `configure notifications` and `check-upgrade`. If the installed version is still 3.3.3, changing notification settings still runs the full installer. Upgrade the local program first. If only configuration remains, install SUN first. With 3.5.0 installed, changing notification settings preserves the installed build, automatic update policy, and timer enablement and activity. Only an explicit `--time` rewrites the timer unit. Passing an unchanged recipient and token again skips the default preflight. Supplying a Feishu App Secret explicitly still triggers verification.
+
+**To downgrade manually to 3.3.3**, restore the pre-upgrade executable, configuration and matching credentials together. SUN 3.5.0 reads a 3.3.3 configuration without manual migration. When it writes the file, `CONFIG_VERSION` stays at `4` but the file gains `NOTIFY_RECOVERY` and `SUMMARY_DAYS`. Version 3.3.3 rejects these keys even when both have their default value of `0`, so replacing just the executable will fail. If you use Feishu, make sure you can recover the App Secret from a separate secure source before upgrading.
+
+The bootstrap rejects older upgrade candidates. Only a committed version increase triggers an upgrade notice, which reports whether the self-check passed, failed, or was skipped. On best-effort systems run `sudo security-update-notify upgrade --allow-best-effort`. If your installed version does not recognize the option, append `--allow-best-effort` to the one-line upgrade command above.
 
 ## Related documentation
 

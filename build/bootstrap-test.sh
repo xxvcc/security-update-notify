@@ -41,13 +41,19 @@ printf 'called\n' >'$TMP/package-manager-called'
 exit 99
 EOF
 chmod 0755 "$TMP/invalid-path/apt-get"
-expect_rc 2 /usr/bin/env PATH="$TMP/invalid-path" /bin/bash -p "$ROOT/sun.sh" \
-  --lang en --verify-signature off --version bad/value install --non-interactive
-[[ ! -e "$TMP/package-manager-called" ]]
-expect_rc 2 /usr/bin/env PATH="$TMP/invalid-path" /bin/bash -p "$ROOT/sun.sh" \
+# Production replaces caller PATH. Exercise its fixed path on a disposable copy.
+sed "s|^readonly SYSTEM_PATH=.*|readonly SYSTEM_PATH='$TMP/invalid-path'|" \
+  "$ROOT/sun.sh" >"$TMP/invalid-sun.sh"
+for version in bad/value dev v3.3.3 3.3.3-01 3.3.3-alpha..rc; do
+  expect_rc 2 /bin/bash -p "$TMP/invalid-sun.sh" \
+    --lang en --verify-signature off --version "$version" install --non-interactive
+  grep -Fq "Invalid VERSION: $version" "$TMP/out"
+  [[ ! -e "$TMP/package-manager-called" ]]
+done
+expect_rc 2 /bin/bash -p "$TMP/invalid-sun.sh" \
   --lang en --verify-signature off --repo invalid --version 1.0.0 install --non-interactive
 [[ ! -e "$TMP/package-manager-called" ]]
-expect_rc 2 /usr/bin/env PATH="$TMP/invalid-path" /bin/bash -p "$ROOT/sun.sh" \
+expect_rc 2 /bin/bash -p "$TMP/invalid-sun.sh" \
   --lang en --verify-signature off --base-url http://invalid.example --version 1.0.0 install --non-interactive
 [[ ! -e "$TMP/package-manager-called" ]]
 
@@ -94,115 +100,10 @@ set -e
 }
 grep -Fq '已取消。' "$TMP/out"
 
-# Exercise the real bootstrap menu functions through a PTY without downloading
-# or installing a release. The fake run_go records only confirmed dispatches.
-python3 -I - "$ROOT/sun.sh" "$TMP/bootstrap-menu-harness.sh" <<'PY'
-import sys
-from pathlib import Path
-
-source = Path(sys.argv[1]).read_text(encoding="utf-8")
-helpers_start = source.index("m()  {")
-helpers_end = source.index("\nusage() {", helpers_start)
-menu_start = source.index("run_menu() {")
-menu_end = source.index("\n\ncase \"$RUN_MODE\"", menu_start)
-harness = """#!/usr/bin/env bash
-set -euo pipefail
-UI_LANG=en
-INSTALL_ARGS=()
-readonly MAX_TTY_INPUT_BYTES=1024
-"""
-harness += source[helpers_start:helpers_end]
-harness += r'''
-run_go() {
-  printf '%s\n' "$@" >"${SUN_MENU_ACTION_LOG:?}"
-  exit 0
-}
-'''
-harness += source[menu_start:menu_end]
-harness += "\nrun_menu\n"
-Path(sys.argv[2]).write_text(harness, encoding="utf-8")
-PY
-chmod 0755 "$TMP/bootstrap-menu-harness.sh"
-if grep -Eq 'if[[:space:]]+![[:space:]]+confirm_tty_(exact|yes_no)' "$ROOT/sun.sh"; then
-  echo 'sun.sh negates a menu confirmation and would lose its original status' >&2
-  exit 1
-fi
-
-run_bootstrap_menu_pty() {
-  local expected="$1" name="$2" output="$TMP/menu-$2.out"
-  shift 2
-  rm -f "$TMP/menu-action"
-  set +e
-  SUN_MENU_ACTION_LOG="$TMP/menu-action" \
-    python3 -I "$ROOT/build/pty-driver.py" --output "$output" --timeout 20 "$@" \
-      -- /bin/bash "$TMP/bootstrap-menu-harness.sh"
-  local actual=$?
-  set -e
-  [[ "$actual" -eq "$expected" ]] || {
-    sed -n '1,240p' "$output" >&2
-    printf 'bootstrap menu %s exited %s, expected %s\n' "$name" "$actual" "$expected" >&2
-    exit 1
-  }
-}
-
-main_prompt='Enter choice [1-4/0]: '
-uninstall_prompt='Enter choice [1/2/0]: '
-check_prompt='Enter choice [1/2/3/4/0]: '
-purge_prompt='This restores SUN-managed apt/dnf automatic-update configuration and removes SUN configuration, notification credentials, state, upgrade backups, and logs. Type PURGE to confirm: '
-notify_prompt='This action will send a test notification. Continue? [y/N]: '
-
-run_bootstrap_menu_pty 0 cancelled \
-  --step visible "$main_prompt" $'3\n' \
-  --step visible "$uninstall_prompt" $'2\n' \
-  --step visible "$purge_prompt" $' PURGE \n' \
-  --step visible "$main_prompt" $'4\n' \
-  --step visible "$check_prompt" $'3\n' \
-  --step visible "$notify_prompt" $'n\n' \
-  --step visible "$main_prompt" $'0\n'
-[[ ! -e "$TMP/menu-action" ]]
-grep -Fq 'Confirmation did not match; cancelled.' "$TMP/menu-cancelled.out"
-
-run_bootstrap_menu_pty 0 keep-config \
-  --step visible "$main_prompt" $'3\n' \
-  --step visible "$uninstall_prompt" $'1\n' \
-  --step visible 'Type YES to uninstall and keep configuration: ' $'YES\n'
-[[ "$(cat "$TMP/menu-action")" == uninstall ]]
-
-run_bootstrap_menu_pty 0 purge \
-  --step visible "$main_prompt" $'3\n' \
-  --step visible "$uninstall_prompt" $'2\n' \
-  --step visible "$purge_prompt" $'PURGE\n'
-[[ "$(cat "$TMP/menu-action")" == $'uninstall\n--purge-config' ]]
-
-for notification in '3:--send-test' '4:--simulate-reboot'; do
-  choice="${notification%%:*}"
-  flag="${notification#*:}"
-  run_bootstrap_menu_pty 0 "notify-$choice" \
-    --step visible "$main_prompt" $'4\n' \
-    --step visible "$check_prompt" "$choice"$'\n' \
-    --step visible "$notify_prompt" $'invalid\n' \
-    --step visible "$notify_prompt" $'y\n'
-  [[ "$(cat "$TMP/menu-action")" == $'test\n'"$flag"$'\n--no-dedupe' ]]
-  grep -Fq 'Invalid input; enter y or n.' "$TMP/menu-notify-$choice.out"
-done
-
-run_bootstrap_menu_pty 2 eof \
-  --step visible "$main_prompt" $'3\n' \
-  --step visible "$uninstall_prompt" $'2\n' \
-  --step eof "$purge_prompt" ''
-[[ ! -e "$TMP/menu-action" ]]
-grep -Fq 'Cancelled.' "$TMP/menu-eof.out"
-
-printf -v oversized '%*s' 1025 ''
-oversized="${oversized// /x}"$'\n'
-run_bootstrap_menu_pty 0 oversized \
-  --step visible "$main_prompt" "$oversized" \
-  --step visible "$main_prompt" $'0\n'
-[[ ! -e "$TMP/menu-action" ]]
-grep -Fq 'Input is too long; try again.' "$TMP/menu-oversized.out"
-
+# The installed Go menu has its own PTY lifecycle tests. Exercise the real
+# bootstrap and its legacy installation prompt through the same offline harness.
 if [[ "${SUN_BOOTSTRAP_MENU_TEST_ONLY:-0}" == 1 ]]; then
-  echo 'Bootstrap menu confirmation and bounded-input tests passed'
+  python3 -I "$ROOT/build/bootstrap-dispatch-test.py" BootstrapTests.test_menu
   exit 0
 fi
 
@@ -568,5 +469,7 @@ EOF
 expect_rc 0 /bin/bash -p "$TMP/entry-probe.sh" 'argument with spaces' <<<'original stdin'
 grep -Fxq 'input=original stdin' "$TMP/out"
 grep -Fxq 'arg=argument with spaces' "$TMP/out"
+
+python3 -I "$ROOT/build/bootstrap-dispatch-test.py"
 
 echo 'Bootstrap argument, TTY, and package-selection tests passed'

@@ -21,7 +21,8 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'release' &&
        github.event.workflow_run.conclusion == 'success')
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 only offers qemu-user-static as a virtual package.
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
       artifact_name: ${{ steps.bundle.outputs.artifact-name }}
@@ -31,6 +32,7 @@ jobs:
       TAG: ${{ github.event.workflow_run.head_branch || inputs.tag }}
     steps:
       - name: Validate release identity
+        id: validate_tag
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([._-][0-9A-Za-z]+)?$ && "${#TAG}" -le 65 ]] || {
@@ -39,6 +41,7 @@ jobs:
           }
 
       - name: Require immutable release state
+        id: check_immutable
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -76,6 +79,7 @@ jobs:
           persist-credentials: false
 
       - name: Bind release tag to the verified commit
+        id: bind_tag
         env:
           EXPECTED_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           GH_TOKEN: ${{ github.token }}
@@ -139,49 +143,15 @@ jobs:
           }
 
       - name: Install runtime verification tools
+        id: runtime_tools
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             binutils qemu-user-static
 
-      - name: Prepare bounded HTTPS downloader
-        run: |
-          set -euo pipefail
-          cat > "$RUNNER_TEMP/download-limited" <<'DOWNLOAD_SCRIPT'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          [[ $# -eq 3 && "$1" =~ ^[0-9]+$ && "$1" -gt 0 ]] || exit 2
-          limit="$1"
-          output="$2"
-          url="$3"
-          part="${output}.part"
-          rm -f -- "$part"
-          if /usr/bin/python3 -I -c '
-          import os
-          import resource
-          import sys
-
-          limit = int(sys.argv[1])
-          path = sys.argv[2]
-          with open(path, "xb"):
-              pass
-          resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
-          os.execv(sys.argv[3], sys.argv[3:])
-          ' "$limit" "$part" /usr/bin/timeout --signal=TERM --kill-after=5s 180s \
-              /usr/bin/curl --disable --fail --location --silent --show-error \
-                --connect-timeout 20 --max-time 120 --retry 3 --retry-delay 1 \
-                --retry-all-errors --retry-max-time 150 --max-filesize "$limit" \
-                --proto '=https' --proto-redir '=https' --output "$part" "$url" \
-              && mv -f -- "$part" "$output"; then
-            exit 0
-          fi
-          rm -f -- "$part"
-          exit 1
-          DOWNLOAD_SCRIPT
-          chmod 0700 "$RUNNER_TEMP/download-limited"
-
       - name: Download release assets
+        id: fetch_assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -227,13 +197,14 @@ jobs:
           for asset in "${expected_assets[@]}"; do
             limit=1048576
             [[ "$asset" != "$tarball" ]] || limit=268435456
-            "$RUNNER_TEMP/download-limited" "$limit" "rel/$asset" \
+            /bin/bash -p build/download-limited.sh "$limit" "rel/$asset" \
               "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$asset"
           done
           printf 'BOOTSTRAP_SIGNATURE_ASSET=%s\nBOOTSTRAP_VERSION_NOTATION=%s\n' \
             "$bootstrap_signature_asset" "$bootstrap_version_notation" >> "$GITHUB_ENV"
 
       - name: Verify checksum and pinned GPG signature
+        id: verify_assets
         run: |
           set -euo pipefail
           version="${TAG#v}"
@@ -350,6 +321,7 @@ jobs:
           printf 'VERSION=%s\nTARBALL=%s\nPIN=%s\n' "$version" "$tarball" "$pin" >> "$GITHUB_ENV"
 
       - name: Verify every packaged runtime
+        id: verify_runtimes
         run: |
           set -euo pipefail
           release_work="$(mktemp -d)"
@@ -657,6 +629,7 @@ jobs:
           digest-mismatch: error
 
       - name: Revalidate artifact structure and metadata
+        id: verify_bundle
         env:
           EXPECTED_ARTIFACT_NAME: ${{ needs.verify-release.outputs.artifact_name }}
           EXPECTED_ARTIFACT_DIGEST: ${{ needs.verify-release.outputs.artifact_digest }}
@@ -915,6 +888,7 @@ jobs:
           mv verified-bundle/deploy deploy
 
       - name: Revalidate signed release data without executing it
+        id: verify_signatures
         run: |
           set -euo pipefail
           release_dir="deploy/$TAG"
@@ -1004,45 +978,8 @@ jobs:
           sys.stdout.write("\n")
           PY
 
-      - name: Prepare bounded HTTPS downloader for deployment
-        run: |
-          set -euo pipefail
-          downloader="${RUNNER_TEMP:?}/download-limited"
-          cat > "$downloader" <<'DOWNLOAD_SCRIPT'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          [[ $# -eq 3 && "$1" =~ ^[0-9]+$ && "$1" -gt 0 ]] || exit 2
-          limit="$1"
-          output="$2"
-          url="$3"
-          part="${output}.part"
-          rm -f -- "$part"
-          if /usr/bin/python3 -I -c '
-          import os
-          import resource
-          import sys
-
-          limit = int(sys.argv[1])
-          path = sys.argv[2]
-          with open(path, "xb"):
-              pass
-          resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
-          os.execv(sys.argv[3], sys.argv[3:])
-          ' "$limit" "$part" /usr/bin/env -i PATH=/usr/bin:/bin \
-              /usr/bin/timeout --signal=TERM --kill-after=5s 180s \
-              curl --disable --fail --location --silent --show-error \
-                --connect-timeout 20 --max-time 120 --retry 3 --retry-delay 1 \
-                --retry-all-errors --retry-max-time 150 --max-filesize "$limit" \
-                --proto '=https' --proto-redir '=https' --output "$part" "$url" \
-              && mv -f -- "$part" "$output"; then
-            exit 0
-          fi
-          rm -f -- "$part"
-          exit 1
-          DOWNLOAD_SCRIPT
-          chmod 0700 "$downloader"
-
       - name: Configure pinned SSH identity
+        id: ssh_setup
         env:
           MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
           MIRROR_KNOWN_HOSTS: ${{ secrets.MIRROR_KNOWN_HOSTS }}
@@ -1060,12 +997,14 @@ jobs:
             "$HOME" "$MIRROR_PORT" "$HOME" >> "$GITHUB_ENV"
 
       - name: Upload immutable signed release files
+        id: publish_tag
         run: |
           set -euo pipefail
           rsync --archive --checksum --delay-updates --chmod=D755,F644 \
             "deploy/$TAG/" "$MIRROR_USER@$MIRROR_HOST:$TAG/"
 
       - name: Verify release files through the public mirror
+        id: readback_tag
         run: |
           set -euo pipefail
           mkdir public-check
@@ -1079,7 +1018,7 @@ jobs:
           for asset in "${assets[@]}"; do
             limit=1048576
             [[ "$asset" != "$TARBALL" ]] || limit=268435456
-            "$RUNNER_TEMP/download-limited" "$limit" "public-check/$asset" \
+            /bin/bash -p build/download-limited.sh "$limit" "public-check/$asset" \
               "$MIRROR_BASE_URL/$TAG/$asset?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT"
             cmp "deploy/$TAG/$asset" "public-check/$asset"
           done
@@ -1142,6 +1081,7 @@ jobs:
           fi
 
       - name: Confirm GitHub Latest before stable update
+        id: check_latest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1167,26 +1107,29 @@ jobs:
             "$update_latest" "$stable_bootstrap_updated" >> "$GITHUB_ENV"
 
       - name: Publish stable bootstrap through forced-command rrsync
+        id: publish_bootstrap
         if: env.STABLE_BOOTSTRAP_UPDATED == '1'
         run: |
           set -euo pipefail
           rsync --archive --checksum --delay-updates --chmod=F644 \
             "deploy/$TAG/sun.sh" "$MIRROR_USER@$MIRROR_HOST:sun.sh"
-          "$RUNNER_TEMP/download-limited" 1048576 public-sun.sh \
+          /bin/bash -p build/download-limited.sh 1048576 public-sun.sh \
             "$MIRROR_BASE_URL/sun.sh?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT"
           cmp "deploy/$TAG/sun.sh" public-sun.sh
 
       - name: Publish latest manifest last through forced-command rrsync
+        id: publish_manifest
         if: env.UPDATE_LATEST == '1'
         run: |
           set -euo pipefail
           rsync --archive --checksum --delay-updates --chmod=F644 \
             latest.json "$MIRROR_USER@$MIRROR_HOST:latest.json"
-          "$RUNNER_TEMP/download-limited" 1048576 public-latest.json \
+          /bin/bash -p build/download-limited.sh 1048576 public-latest.json \
             "$MIRROR_BASE_URL/latest.json?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT"
           cmp latest.json public-latest.json
 
       - name: Remove SSH identity
+        id: ssh_cleanup
         if: always()
         run: rm -f "$HOME/.ssh/mirror_key" "$HOME/.ssh/known_hosts"
 

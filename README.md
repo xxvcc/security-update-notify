@@ -58,7 +58,7 @@ SUN 自动完成安全更新，并把真正需要管理员介入的状态整理�
 - 检查自动更新策略、timer 激活状态、软件源元数据和包管理器一致性。
 - 支持中文或英文界面与通知，不在同一界面混排。
 - 支持交互式安装、配置复用、非交互部署和签名自升级。
-- 默认每天最多重复提醒一次，也支持只提醒一次或每 N 天提醒。
+- 新安装默认分级提醒。重要异常每天提醒，普通维护每 3 天提醒，SUN 每个新版本提醒一次。
 - 仅发起必要的出站 HTTPS 请求，没有 Web 面板或远程命令入口。
 
 ## 工作方式
@@ -134,6 +134,15 @@ sudo security-update-notify menu
 `security-update-notify run`。安装器只会在 `/usr/local/sbin/sun` 不存在时创建短命令，若该路径已被占用会保留
 原对象并显示警告，此时使用上面的完整菜单入口。菜单动作、确认与退出语义见[日常运维与恢复](docs/operations.md#交互菜单)。
 
+查看本机定时器、最近检查、连续失败次数及每个渠道的投递状态。`status` 不发起网络请求。单渠道测试会给所选目标发送一条明确标记的测试消息，跳过系统诊断。
+
+```bash
+sudo sun status
+sudo security-update-notify status --json
+sudo security-update-notify test --channel telegram
+sudo security-update-notify test --channel feishu
+```
+
 立即诊断：
 
 ```bash
@@ -191,7 +200,9 @@ sudo security-update-notify uninstall --purge-config
 | `NOTIFY_CHANNELS` | `telegram` | `telegram`、`feishu` 或两者 |
 | `NOTIFY_LANG` | `zh` | 通知语言 |
 | `INCLUDE_PUBLIC_IP` | `1` | 是否在通知中显示出口 IP |
-| `DEDUP_MODE` | `daily` | `once`、`daily` 或 `interval` |
+| `NOTIFY_RECOVERY` | `0` | 确认恢复后通知此前收到告警的目标 |
+| `SUMMARY_DAYS` | `0` | 正常摘要间隔天数，0 关闭 |
+| `DEDUP_MODE` | `tiered` | `tiered`、`once`、`daily` 或 `interval` |
 | `PENDING_ALERT_DAYS` | `3` | 补丁持续滞留多久后告警 |
 | `RESTART_ALERT_DAYS` | `7` | 重启需求持续多久后升级告警 |
 | `CHECK_UPDATE_HEALTH` | `1` | 检查策略、包状态和软件源健康 |

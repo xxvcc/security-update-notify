@@ -2,15 +2,13 @@ package uninstaller
 
 import (
 	"bytes"
-
 	"errors"
 	"fmt"
-
 	"path/filepath"
 
 	"github.com/xxvcc/security-update-notify/internal/aptconfig"
-
 	"github.com/xxvcc/security-update-notify/internal/dependencyproof"
+	"github.com/xxvcc/security-update-notify/internal/installer/policybackup"
 )
 
 func restoreAPT(root string) (string, error) {
@@ -38,10 +36,7 @@ func restoreAPTWithRemove(root string, beforeRemove func(string) error) (string,
 	marker := filepath.Base(aptAbsentLogical)
 	legacyMarker := filepath.Base(aptLegacyAbsent)
 	proof := filepath.Base(aptDependencyProof)
-	timestamps := append(
-		restoreTimestampNames(names, fixed+".", ""),
-		restoreTimestampNames(names, destination+".security-update-notify.", ".bak")...,
-	)
+	timestamps := policybackup.Timestamps(names, policybackup.APT, policybackup.LegacyAPT)
 	timestampSnapshots, err := directory.readSnapshots(timestamps, restoreConfigLimit)
 	if err != nil {
 		return "", fmt.Errorf("inspect apt timestamp backups: %w", err)

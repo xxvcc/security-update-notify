@@ -1,150 +1,132 @@
 package installer
 
 import (
-	"errors"
+	"bytes"
 	"fmt"
-	"io/fs"
-
 	"path"
 	"strings"
 
-	"github.com/xxvcc/security-update-notify/internal/aptconfig"
 	"github.com/xxvcc/security-update-notify/internal/dnfconfig"
 )
 
 func (i *Installer) installBackendPolicy(plan installPlan, payload Payload, b *backup) error {
-	stamp := i.now().Format("20060102150405")
-	if plan.backend == "apt" {
-		if err := i.ensureDir("/etc/apt/apt.conf.d", 0o755); err != nil {
-			return failure("create apt configuration directory", err)
-		}
-		if err := i.ensureDir("/etc/needrestart/conf.d", 0o755); err != nil {
+	p, err := policyForEngine(plan.profile.Engine)
+	if err != nil {
+		return err
+	}
+	if err := i.ensureDir(path.Dir(p.current), 0o755); err != nil {
+		return failure("create "+p.backend+" configuration directory", err)
+	}
+	if p.backend == "apt" {
+		if err := i.ensureDir(path.Dir(needrestartPolicyPath), 0o755); err != nil {
 			return failure("create needrestart directory", err)
 		}
-		if err := i.fs.WriteFileAtomic("/etc/needrestart/conf.d/99-security-update-notify-report-only.conf", payload.Needrestart, 0o644); err != nil {
+		if err := i.fs.WriteFileAtomic(needrestartPolicyPath, payload.Needrestart, 0o644); err != nil {
 			return failure("install needrestart policy", err)
 		}
-		if exists, err := i.exists(aptPeriodicPath); err != nil {
-			return failure("inspect apt periodic config", err)
-		} else if exists {
-			info, err := i.fs.Lstat(aptPeriodicPath)
-			if err != nil {
-				return failure("inspect apt periodic config", err)
-			}
-			if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > 4<<20 {
-				return failure("inspect apt periodic config", errors.New("20auto-upgrades must be a regular file no larger than 4 MiB"))
-			}
-			timestampBackup := aptPeriodicPath + ".security-update-notify." + stamp + ".bak"
-			if err := i.snapshotAdditionalPath(b, timestampBackup); err != nil {
-				return err
-			}
-			if err := i.copyNode(aptPeriodicPath, timestampBackup); err != nil {
-				return failure("backup apt periodic config", err)
-			}
-			stable, err := i.validBaselineFile(aptStableBackupPath)
-			if err != nil {
-				return failure("inspect stable apt backup", err)
-			}
-			marker, err := i.validAPTAbsentMarkerAt(aptAbsentMarkerPath)
-			if err != nil {
-				return failure("inspect apt absence marker", err)
-			}
-			if !stable && !marker {
-				baseline, err := i.oldestAPTProjectBackup(false)
-				if err != nil {
-					return failure("select original apt backup", err)
-				}
-				if baseline == "" {
-					baseline = aptPeriodicPath
-				}
-				if err := i.copyNode(baseline, aptStableBackupPath); err != nil {
-					return failure("create stable apt backup", err)
-				}
-			}
-		}
-		if err := i.fs.WriteFileAtomic(aptPeriodicPath, []byte(aptPeriodicConfig), 0o644); err != nil {
-			return failure("install apt periodic config", err)
-		}
-		if err := i.fs.WriteFileAtomic("/etc/apt/apt.conf.d/52unattended-upgrades-security-update-notify", []byte(aptUnattendedPolicy), 0o644); err != nil {
+	}
+	if err := i.installAutomaticPolicy(p, b); err != nil {
+		return err
+	}
+	if p.backend == "apt" {
+		if err := i.fs.WriteFileAtomic(aptUnattendedPath, []byte(aptUnattendedPolicy), 0o644); err != nil {
 			return failure("install unattended-upgrades policy", err)
 		}
-		return nil
+	}
+	return nil
+}
+
+func (i *Installer) installAutomaticPolicy(p policyFiles, b *backup) error {
+	original, info, err := i.readTrustedRegularFileInfo(p.current, p.limit)
+	if err != nil {
+		return failure("read "+p.backend+" automatic config", err)
+	}
+	stable, stableInfo, err := i.readTrustedRegularFileInfo(p.stable, p.limit)
+	if err != nil {
+		return failure("inspect stable "+p.backend+" backup", err)
+	}
+	marker, err := i.validAbsentMarkerAt(p.marker, p.markerText, p.backend)
+	if err != nil {
+		return failure("inspect "+p.backend+" absence marker", err)
 	}
 
-	const automatic = dnfAutomaticPath
-	exists, err := i.exists(automatic)
-	if err != nil {
-		return failure("inspect dnf automatic config", err)
-	}
-	if err := i.ensureDir(path.Dir(automatic), 0o755); err != nil {
-		return failure("create dnf configuration directory", err)
-	}
-	marker, err := i.validDNFAbsentMarkerAt(dnfAbsentMarkerPath, plan.profile.Engine)
-	if err != nil {
-		return failure("inspect dnf absence marker", err)
-	}
-	stable, err := i.validBaselineFile(dnfStableBackupPath)
-	if err != nil {
-		return failure("inspect stable dnf backup", err)
-	}
-	var data []byte
-	if !exists && stable {
-		var baselineExists bool
-		data, baselineExists, err = i.readTrustedRegularFile(dnfStableBackupPath, 4<<20)
-		if err != nil || !baselineExists {
-			if err == nil {
-				err = fs.ErrNotExist
-			}
-			return failure("read stable dnf backup", err)
+	// Render and validate before publishing any history that purge could later
+	// mistake for an original policy. APT has a fixed template. DNF preserves
+	// unmanaged keys and the verified access metadata of its source.
+	data := []byte(aptPeriodicConfig)
+	template, templateInfo := p.current, info
+	if p.backend == "dnf" {
+		data = original
+		label := "dnf automatic config"
+		if info == nil && stableInfo != nil {
+			template, templateInfo, data = p.stable, stableInfo, stable
+			label = "stable dnf backup"
 		}
 		if _, err := parseStrictINI(data); err != nil {
-			return failure("validate stable dnf backup", err)
+			return failure("validate "+label, err)
+		}
+		data = managedDNFPolicy(data)
+		if _, err := parseStrictINI(data); err != nil {
+			return failure("validate managed dnf automatic config", err)
 		}
 	}
-	if exists {
-		info, err := i.fs.Lstat(automatic)
+
+	// Preserve the original even if it already matches our template. Without
+	// this baseline a later purge could treat an existing file as SUN-owned.
+	if info != nil && stableInfo == nil && !marker {
+		source, err := i.oldestPolicyBackup(p, false)
 		if err != nil {
-			return failure("inspect dnf automatic config", err)
+			return failure("select original "+p.backend+" backup", err)
 		}
-		if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return failure("inspect dnf automatic config", errors.New("automatic.conf must be a regular file, not a symlink"))
+		if source == "" {
+			source = p.current
 		}
-		if info.Size() < 0 || info.Size() > 4<<20 {
-			return failure("inspect dnf automatic config", errors.New("automatic.conf exceeds 4 MiB"))
+		if err := i.copyNode(source, p.stable); err != nil {
+			return failure("create stable "+p.backend+" backup", err)
 		}
-		var currentExists bool
-		data, currentExists, err = i.readTrustedRegularFile(automatic, 4<<20)
-		if err != nil || !currentExists {
-			if err == nil {
-				err = fs.ErrNotExist
-			}
-			return failure("read dnf automatic config", err)
+	}
+	if info != nil {
+		if bytes.Equal(original, data) {
+			return nil
 		}
-		// Validate before creating any persistent baseline or timestamp. Otherwise a failed first
-		// install can leave a malformed timestamp that a later retry mistakes for the original baseline.
-		if _, err := parseStrictINI(data); err != nil {
-			return failure("validate dnf automatic config", err)
-		}
-		if !stable && !marker {
-			baseline, err := i.oldestDNFProjectBackup()
-			if err != nil {
-				return failure("select original dnf backup", err)
-			}
-			if baseline == "" {
-				baseline = automatic
-			}
-			if err := i.copyNode(baseline, dnfStableBackupPath); err != nil {
-				return failure("create stable dnf backup", err)
-			}
-		}
-		timestampBackup := automatic + ".security-update-notify.bak." + stamp
-		if err := i.snapshotAdditionalPath(b, timestampBackup); err != nil {
+		if err := i.snapshotPolicyChange(p, b, original); err != nil {
 			return err
 		}
-		if err := i.copyNode(automatic, timestampBackup); err != nil {
-			return failure("backup dnf automatic config", err)
-		}
 	}
+	if p.backend == "dnf" && templateInfo != nil {
+		err = i.fs.WriteFileAtomicLike(p.current, data, template, templateInfo)
+	} else {
+		err = i.fs.WriteFileAtomic(p.current, data, 0o644)
+	}
+	if err != nil {
+		return failure("install "+p.backend+" automatic policy", err)
+	}
+	return nil
+}
+
+func (i *Installer) snapshotPolicyChange(p policyFiles, b *backup, original []byte) error {
+	stamp := i.now().Format("20060102150405")
+	name := path.Join(path.Dir(p.current), p.history.Name(stamp))
+	existing, exists, err := i.readTrustedRegularFile(name, p.limit)
+	if err != nil {
+		return failure("inspect policy history", err)
+	}
+	if exists {
+		if bytes.Equal(existing, original) {
+			return nil
+		}
+		return failure("preserve policy history", fmt.Errorf("another snapshot already exists at %s", name))
+	}
+	if err := i.snapshotAdditionalPath(b, name); err != nil {
+		return err
+	}
+	if err := i.copyNode(p.current, name); err != nil {
+		return failure("backup "+p.backend+" automatic config", err)
+	}
+	return nil
+}
+
+func managedDNFPolicy(data []byte) []byte {
 	for _, setting := range [][3]string{
 		{"commands", "upgrade_type", "security"},
 		{"commands", "apply_updates", "yes"},
@@ -154,105 +136,7 @@ func (i *Installer) installBackendPolicy(plan installPlan, payload Payload, b *b
 	} {
 		data = setINI(data, setting[0], setting[1], setting[2])
 	}
-	if _, err := parseStrictINI(data); err != nil {
-		return failure("validate managed dnf automatic config", err)
-	}
-	if err := i.fs.WriteFileAtomic(automatic, data, 0o644); err != nil {
-		return failure("install dnf automatic policy", err)
-	}
-	return nil
-}
-
-func (i *Installer) oldestAPTProjectBackup(skipManagedPolicy bool) (string, error) {
-	entries, err := i.fs.ReadDir(path.Dir(aptPeriodicPath))
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	prefix := path.Base(aptPeriodicPath) + ".security-update-notify."
-	suffix := ".bak"
-	oldest := ""
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
-			continue
-		}
-		stamp := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
-		if !validBackupTimestamp(stamp) {
-			continue
-		}
-		candidate := path.Join(path.Dir(aptPeriodicPath), name)
-		info, err := i.fs.Lstat(candidate)
-		if err != nil {
-			return "", err
-		}
-		if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > 4<<20 {
-			return "", fmt.Errorf("%s must be a regular file no larger than 4 MiB", candidate)
-		}
-		if skipManagedPolicy {
-			data, exists, err := i.readTrustedRegularFile(candidate, 4<<20)
-			if err != nil || !exists {
-				if err == nil {
-					err = fs.ErrNotExist
-				}
-				return "", err
-			}
-			if aptconfig.IsManagedPeriodic(data) {
-				continue
-			}
-		}
-		if oldest == "" || candidate < oldest {
-			oldest = candidate
-		}
-	}
-	return oldest, nil
-}
-
-func (i *Installer) oldestDNFProjectBackup() (string, error) {
-	entries, err := i.fs.ReadDir(path.Dir(dnfAutomaticPath))
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	prefix := path.Base(dnfStableBackupPath) + "."
-	oldest := ""
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, prefix) || len(name) == len(prefix) {
-			continue
-		}
-		if !validBackupTimestamp(strings.TrimPrefix(name, prefix)) {
-			continue
-		}
-		candidate := path.Join(path.Dir(dnfAutomaticPath), name)
-		info, err := i.fs.Lstat(candidate)
-		if err != nil {
-			return "", err
-		}
-		if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > 4<<20 {
-			return "", fmt.Errorf("%s must be a regular file no larger than 4 MiB", candidate)
-		}
-		if oldest == "" || candidate < oldest {
-			oldest = candidate
-		}
-	}
-	return oldest, nil
-}
-
-func validBackupTimestamp(value string) bool {
-	if len(value) != len("20060102150405") {
-		return false
-	}
-	for _, character := range value {
-		if character < '0' || character > '9' {
-			return false
-		}
-	}
-	return true
+	return data
 }
 
 func setINI(data []byte, section, key, value string) []byte {

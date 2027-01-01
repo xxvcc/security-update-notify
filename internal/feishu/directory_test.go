@@ -79,6 +79,19 @@ func TestSanitizeDisplayHintRemovesTerminalAndBidiControls(t *testing.T) {
 	}
 }
 
+func TestDirectoryAbnormalsAcceptOnlyAbsentNullOrEmptyCollections(t *testing.T) {
+	for _, raw := range []string{"", "null", "[]", "[ ]", "{}", "{ }", "\n[\t\r\n]", "{\n  }"} {
+		if rawJSONNonEmpty(json.RawMessage(raw)) {
+			t.Errorf("rejected empty abnormals %q", raw)
+		}
+	}
+	for _, raw := range []string{`[{"error":"partial"}]`, `{"err":[]}`, "[null]", "false", "0", `""`, "[", "[] {}", " "} {
+		if !rawJSONNonEmpty(json.RawMessage(raw)) {
+			t.Errorf("accepted unexpected or malformed abnormals %q", raw)
+		}
+	}
+}
+
 func TestScanDirectoryRejectsBrokenPaginationAndPartialResults(t *testing.T) {
 	tests := map[string]func(call int32) string{
 		"repeated token": func(call int32) string {

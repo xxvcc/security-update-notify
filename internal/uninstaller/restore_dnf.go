@@ -2,11 +2,11 @@ package uninstaller
 
 import (
 	"bytes"
-
 	"errors"
 	"fmt"
 
 	"github.com/xxvcc/security-update-notify/internal/dnfconfig"
+	"github.com/xxvcc/security-update-notify/internal/installer/policybackup"
 )
 
 func restoreDNF(root string) (string, bool, error) {
@@ -22,6 +22,10 @@ func restoreDNFWithRemove(root string, beforeRemove func(string) error) (string,
 		return "", false, nil
 	}
 	defer directory.close()
+	return restoreDNFDirectory(root, directory, beforeRemove)
+}
+
+func restoreDNFDirectory(root string, directory *restoreDirectory, beforeRemove func(string) error) (string, bool, error) {
 	names, err := directory.names()
 	if err != nil {
 		return "", false, fmt.Errorf("list dnf backups: %w", err)
@@ -33,7 +37,7 @@ func restoreDNFWithRemove(root string, beforeRemove func(string) error) (string,
 	fixed := dnfStableName
 	marker := dnfAbsentName
 	proof := dnfDependencyProofName
-	projectBackups := restoreTimestampNames(names, fixed+".", "")
+	projectBackups := policybackup.Timestamps(names, policybackup.DNF)
 	projectSnapshots, err := directory.readSnapshots(projectBackups, restoreConfigLimit)
 	if err != nil {
 		return "", false, fmt.Errorf("inspect dnf timestamp backups: %w", err)
@@ -65,17 +69,9 @@ func restoreDNFWithRemove(root string, beforeRemove func(string) error) (string,
 			sourceSnapshot = projectSnapshots[source]
 		}
 	}
-	legacy := false
-	if source == "" && !markerExists {
-		legacyBackups := restoreNamesWithPrefix(names, "automatic.conf.bak.")
-		legacySnapshots, err := directory.readSnapshots(legacyBackups, restoreConfigLimit)
-		if err != nil {
-			return "", false, fmt.Errorf("inspect legacy dnf backups: %w", err)
-		}
-		source = newestSnapshotName(legacyBackups, legacySnapshots)
-		sourceSnapshot = legacySnapshots[source]
-		legacy = source != ""
-	}
+	// Generic automatic.conf.bak.* names were also used by administrators.
+	// Even a timestamp and trusted metadata cannot prove SUN ownership.
+	legacy := source != "" && source != fixed
 
 	preserveDependencyDefault := false
 	var configSnapshot regularSnapshot
@@ -123,22 +119,39 @@ func restoreDNFWithRemove(root string, beforeRemove func(string) error) (string,
 		if err := callRestoreRemoveHook(beforeRemove, directory.host(destination)); err != nil {
 			return "", false, fmt.Errorf("restore absent dnf configuration: %w", err)
 		}
-		if err := directory.removeValidated(destination, configSnapshot); err != nil {
+		if err := directory.unlinkValidated(destination, configSnapshot); err != nil {
 			return "", false, fmt.Errorf("restore absent dnf configuration: %w", err)
 		}
 	}
 
-	// Legacy backups may belong to another administrator. Preserve them, as the
-	// shell uninstaller does, and remove only project-owned backups.
+	// Retain the authoritative source or absence marker until every other
+	// snapshot has been durably removed. Even if this sync fails, a retry
+	// will still select the same baseline and sync any earlier unlinks.
+	for _, name := range projectBackups {
+		if name == source || !projectSnapshots[name].exists {
+			continue
+		}
+		if err := callRestoreRemoveHook(beforeRemove, directory.host(name)); err != nil {
+			return sourcePath(directory, source), legacy, fmt.Errorf("clean dnf timestamp backups: %w", err)
+		}
+		if err := directory.unlinkValidated(name, projectSnapshots[name]); err != nil {
+			return sourcePath(directory, source), legacy, fmt.Errorf("clean dnf timestamp backups: %w", err)
+		}
+	}
+	if err := directory.sync(); err != nil {
+		return sourcePath(directory, source), legacy, fmt.Errorf("sync dnf baseline before commit: %w", err)
+	}
 	if markerExists {
 		if err := callRestoreRemoveHook(beforeRemove, directory.host(marker)); err != nil {
 			return sourcePath(directory, source), legacy, fmt.Errorf("commit dnf baseline restoration: %w", err)
 		}
+		var expected regularSnapshot
 		if committedConfig != nil {
-			if err := directory.revalidate(destination, *committedConfig, restoreConfigLimit); err != nil {
-				return sourcePath(directory, source), legacy, fmt.Errorf("commit dnf baseline restoration: %w",
-					directory.recordConflict("dnf configuration changed before marker commit", err))
-			}
+			expected = *committedConfig
+		}
+		if err := directory.revalidate(destination, expected, restoreConfigLimit); err != nil {
+			return sourcePath(directory, source), legacy, fmt.Errorf("commit dnf baseline restoration: %w",
+				directory.recordConflict("dnf configuration changed before marker commit", err))
 		}
 		if proofSnapshot.exists {
 			if err := directory.revalidate(proof, proofSnapshot, 256); err != nil {
@@ -146,12 +159,16 @@ func restoreDNFWithRemove(root string, beforeRemove func(string) error) (string,
 					directory.recordConflict("dnf dependency proof changed before marker commit", err))
 			}
 		}
-		if err := directory.removeValidated(marker, markerSnapshot); err != nil {
+		if err := directory.unlinkValidated(marker, markerSnapshot); err != nil {
 			return sourcePath(directory, source), legacy, fmt.Errorf("commit dnf baseline restoration: %w", err)
 		}
 		if err := directory.sync(); err != nil {
-			return sourcePath(directory, source), legacy, fmt.Errorf("commit dnf baseline restoration: %w",
-				directory.recordConflict("sync dnf marker commit", err))
+			return sourcePath(directory, source), legacy, fmt.Errorf("sync dnf marker commit: %w", err)
+		}
+	}
+	if source != "" {
+		if err := callRestoreRemoveHook(beforeRemove, directory.host(source)); err != nil {
+			return sourcePath(directory, source), legacy, fmt.Errorf("clean dnf baseline: %w", err)
 		}
 	}
 	if committedConfig != nil {
@@ -160,22 +177,21 @@ func restoreDNFWithRemove(root string, beforeRemove func(string) error) (string,
 				directory.recordConflict("dnf configuration changed before cleanup", err))
 		}
 	}
-	metadata := append(append([]string(nil), projectBackups...), fixed)
-	cleanupSnapshots := make(map[string]regularSnapshot, len(projectSnapshots)+2)
-	for name, snapshot := range projectSnapshots {
-		cleanupSnapshots[name] = snapshot
+	if source != "" {
+		if err := directory.unlinkValidated(source, sourceSnapshot); err != nil {
+			return sourcePath(directory, source), legacy, fmt.Errorf("clean dnf baseline: %w", err)
+		}
 	}
-	cleanupSnapshots[fixed] = fixedSnapshot
-	cleanupSnapshots[proof] = proofSnapshot
-	if err := removeRestoreSnapshots(directory, beforeRemove, cleanupSnapshots, metadata...); err != nil {
-		return sourcePath(directory, source), legacy, fmt.Errorf("clean dnf backups: %w", err)
-	}
-	if err := removeRestoreSnapshots(directory, beforeRemove, cleanupSnapshots, proof); err != nil {
-		return sourcePath(directory, source), legacy, fmt.Errorf("clean dnf dependency proof: %w", err)
+	if proofSnapshot.exists {
+		if err := callRestoreRemoveHook(beforeRemove, directory.host(proof)); err != nil {
+			return sourcePath(directory, source), legacy, fmt.Errorf("clean dnf dependency proof: %w", err)
+		}
+		if err := directory.unlinkValidated(proof, proofSnapshot); err != nil {
+			return sourcePath(directory, source), legacy, fmt.Errorf("clean dnf dependency proof: %w", err)
+		}
 	}
 	if err := directory.sync(); err != nil {
-		return sourcePath(directory, source), legacy, fmt.Errorf("sync dnf backup cleanup: %w",
-			directory.recordConflict("sync dnf backup cleanup", err))
+		return sourcePath(directory, source), legacy, fmt.Errorf("sync dnf backup cleanup: %w", err)
 	}
 	return sourcePath(directory, source), legacy, nil
 }

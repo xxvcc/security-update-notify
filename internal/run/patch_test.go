@@ -21,7 +21,10 @@ import (
 
 func TestCollectAPTPackageFactsClassifiesCommandAndRepositoryFailures(t *testing.T) {
 	dir := t.TempDir()
+	calls := filepath.Join(dir, "apt-get.calls")
+	t.Setenv("SUN_APT_CALL_LOG", calls)
 	writeTestCommand(t, dir, "apt-get", `
+printf '%s\n' "$*" >> "$SUN_APT_CALL_LOG"
 case "$*" in
   "-s --with-new-pkgs upgrade")
     printf '%s\n' 'Inst openssl [1] (2 Debian-Security:stable-security [amd64])'
@@ -32,7 +35,7 @@ case "$*" in
       'Inst openssl [1] (2 Debian-Security:stable-security [amd64])' \
       'Inst linux-image [1] (2 Debian-Security:stable-security [amd64])'
     ;;
-  "check -qq") exit 1 ;;
+  "-s check -qq") printf '%s\n' 'E: Unmet dependencies.' >&2; exit 100 ;;
   *) exit 2 ;;
 esac
 `)
@@ -45,6 +48,18 @@ esac
 	t.Setenv("SECURITY_UPDATE_NOTIFY_APT_LISTS_DIR", filepath.Join(t.TempDir(), "missing-lists"))
 
 	pending, blocked, issues := collectAPTPackageFacts(true, time.Now(), 7)
+	log, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range strings.Split(strings.TrimSpace(string(log)), "\n") {
+		if !strings.HasPrefix(args, "-s ") {
+			t.Errorf("daily apt-get probe could take the installation lock: %q", args)
+		}
+	}
+	if !strings.Contains(string(log), "-s check -qq\n") {
+		t.Errorf("missing simulated dependency check: %s", log)
+	}
 	if pending.Count != 0 || len(pending.Packages) != 0 || len(blocked) != 0 {
 		t.Fatalf("pending=%+v blocked=%v", pending, blocked)
 	}
@@ -64,7 +79,7 @@ func TestCollectAPTPackageFactsReportsBlockedQueryFailure(t *testing.T) {
 case "$*" in
   "-s --with-new-pkgs upgrade") ;;
   "-s --with-new-pkgs --ignore-hold upgrade") exit 2 ;;
-  "check -qq") ;;
+  "-s check -qq") ;;
   *) exit 2 ;;
 esac
 `)
@@ -81,7 +96,7 @@ esac
 	t.Setenv("SECURITY_UPDATE_NOTIFY_APT_LISTS_DIR", lists)
 
 	_, blocked, issues := collectAPTPackageFacts(true, time.Now(), 7)
-	if len(blocked) != 0 || !hasIssueCode(issues, "apt-blocked-query-failed") {
+	if len(blocked) != 0 || !hasIssueCode(issues, "apt-blocked-query-failed") || hasIssueCode(issues, "apt-check") {
 		t.Fatalf("blocked=%v issues=%v", blocked, issues)
 	}
 }
@@ -113,7 +128,7 @@ case "$*" in
       'Inst linux-image-lowlatency [1] (2 Ubuntu:jammy-security [amd64])' ;;
   "-s upgrade"|"-s --ignore-hold upgrade")
     printf '%s\n' 'The following packages have been kept back:' 'linux-image-generic linux-image-lowlatency' ;;
-  "check -qq") ;;
+  "-s check -qq") ;;
   *) exit 2 ;;
 esac
 `)

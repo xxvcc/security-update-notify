@@ -79,14 +79,21 @@ type cancellationInstaller struct {
 }
 
 func (f *cancellationInstaller) Install(ctx context.Context, options installer.Options) (result installer.Result, err error) {
-	if err := os.WriteFile(f.called, []byte("called"), 0o600); err != nil {
-		return result, err
-	}
 	defer func() {
 		if errors.Is(err, context.Canceled) {
 			err = errors.Join(err, os.WriteFile(f.marker, []byte("cleanup complete"), 0o600))
 		}
 	}()
+	if options.BeforePrepare != nil {
+		if err := options.BeforePrepare(ctx, &options); err != nil {
+			return result, err
+		}
+		options.BeforePrepare = nil
+	}
+	// Initial prompts now run under the install lock, before any mutation.
+	if err := os.WriteFile(f.called, []byte("called"), 0o600); err != nil {
+		return result, err
+	}
 	if f.mode == "dependencies" {
 		_, err = options.ConfirmDependencies(ctx, installer.DependencyRequest{Backend: "apt", Packages: []string{"needrestart"}})
 		return result, err
@@ -219,9 +226,10 @@ func TestInstallPromptsExitOnFirstTerminationSignal(t *testing.T) {
 				}
 				if mode.name == "initial-secret" {
 					if _, err := os.Stat(called); !errors.Is(err, os.ErrNotExist) {
-						t.Fatalf("initial prompt reached installer: %v", err)
+						t.Fatalf("initial prompt reached installation changes: %v", err)
 					}
-				} else if data, err := os.ReadFile(cleanup); err != nil || string(data) != "cleanup complete" {
+				}
+				if data, err := os.ReadFile(cleanup); err != nil || string(data) != "cleanup complete" {
 					t.Fatalf("cleanup did not complete before signal exit: %q, %v\n%s", data, err, output.String())
 				}
 				if terminal != nil {

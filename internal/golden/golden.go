@@ -1,11 +1,6 @@
-// Package golden 提供迁移期间从 2.x Bash 运行时捕获并冻结的黄金向量（known-answer vectors）：
-// 给定受控场景，记录其 STATE_FILE 去重 alert_hash 与归一化后的 Telegram 正文。这些向量用于阻止
-// 全 Go 实现意外改变兼容输出；原捕获器和 Bash 运行时已在 3.0.0 中删除。
-//
-// Package golden provides frozen known-answer vectors captured from the 2.x Bash runtime during the
-// migration. They record the dedup alert_hash and normalized Telegram body for controlled scenarios and
-// prevent the all-Go implementation from accidentally changing compatible output. The capture tool and
-// Bash runtime were removed in 3.0.0.
+// Package golden preserves the original Bash-compatible alert hashes alongside
+// the current reviewed notification text. The 3.3.4 wording distinguishes
+// simulations and service-only maintenance from a required host reboot.
 package golden
 
 import (

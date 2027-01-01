@@ -58,7 +58,7 @@ var releaseELFIdentities = map[string]releaseELFIdentity{
 // 校验 sha256，用内置 pin 指纹强制校验 GPG 签名（解包前，fail-closed），安全解包并做版本/架构绑定，
 // 最后运行已验证包内当前架构的 Go 二进制完成安装。二进制替换发生在安装器子进程的备份/回滚事务里，
 // 本进程作为“存活父进程”等待并透传其退出码——不做 rename-then-exec 自替换，也不依赖 Bash runtime。
-func SelfUpgrade(ver string, disp i18n.Lang, langExplicit bool) int {
+func SelfUpgrade(ver string, disp i18n.Lang, langExplicit, allowBestEffort bool) int {
 	// Reject a malformed build identity before privilege escalation or any
 	// release-network access. A valid release version is part of the upgrade
 	// trust binding, not merely display text.
@@ -80,7 +80,7 @@ func SelfUpgrade(ver string, disp i18n.Lang, langExplicit bool) int {
 		if resolved, err := filepath.EvalSymlinks(self); err == nil {
 			self = resolved
 		}
-		argv := selfUpgradeSudoArgs(sudo, self, disp, langExplicit)
+		argv := selfUpgradeSudoArgs(sudo, self, disp, langExplicit, allowBestEffort)
 		if err := syscall.Exec(sudo, argv, trustedPATHEnvironment(os.Environ())); err != nil {
 			say(os.Stderr, disp, "sudo 重新执行失败", "Failed to re-exec via sudo")
 			return 1
@@ -170,7 +170,7 @@ func SelfUpgrade(ver string, disp i18n.Lang, langExplicit bool) int {
 
 	say(os.Stdout, disp, "正在以已校验的发布包升级...", "Upgrading from the verified release...")
 	installCtx, cancelInstall := context.WithTimeout(context.Background(), upgradeInstallerTimeout)
-	cmd := upgradeInstallCommand(installCtx, installBinary, extractDir, disp)
+	cmd := upgradeInstallCommand(installCtx, installBinary, extractDir, disp, allowBestEffort)
 	if err := cmd.RunWithTerminationWait(); err != nil {
 		installCtxErr := installCtx.Err()
 		cancelInstall()
@@ -200,10 +200,13 @@ func validUpgradeLocalVersion(ver string) bool {
 	return err == nil
 }
 
-func selfUpgradeSudoArgs(sudo, self string, disp i18n.Lang, langExplicit bool) []string {
+func selfUpgradeSudoArgs(sudo, self string, disp i18n.Lang, langExplicit, allowBestEffort bool) []string {
 	argv := []string{sudo, self, "--upgrade"}
 	if langExplicit {
 		argv = append(argv, "--lang", string(disp))
+	}
+	if allowBestEffort {
+		argv = append(argv, "--allow-best-effort")
 	}
 	return argv
 }
@@ -363,8 +366,12 @@ func readPackageVersion(path string) (string, error) {
 	return value, nil
 }
 
-func upgradeInstallCommand(ctx context.Context, binary, extractDir string, disp i18n.Lang) *sysexec.Cmd {
-	cmd := sysexec.CommandContext(ctx, binary, "install", "--non-interactive", "-y", "--lang", string(disp))
+func upgradeInstallCommand(ctx context.Context, binary, extractDir string, disp i18n.Lang, allowBestEffort bool) *sysexec.Cmd {
+	args := []string{"install", "--non-interactive", "-y", "--lang", string(disp)}
+	if allowBestEffort {
+		args = append(args, "--allow-best-effort")
+	}
+	cmd := sysexec.CommandContext(ctx, binary, args...)
 	cmd.Dir = extractDir
 	cmd.Env = upgradeChildEnvironment(os.Environ(), true)
 	cmd.Stdin = os.Stdin

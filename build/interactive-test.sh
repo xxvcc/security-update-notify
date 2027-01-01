@@ -251,6 +251,9 @@ case "$command" in
   daemon-reload|reset-failed)
     ;;
   show)
+    if [[ "$*" == "security-update-notify.timer -p ActiveState --value" ]]; then
+      if [[ -e "$state/timer-active" ]]; then echo active; else echo inactive; fi
+    fi
     ;;
   list-timers)
     if [[ "${SUN_FAIL_LIST_TIMERS:-0}" == 1 ]]; then
@@ -522,7 +525,9 @@ run_pty 0 "$TMP/menu-configure.out" \
   -- /usr/local/sbin/sun --lang en
 assert_contains "$TMP/menu-configure.out" 'Current notification method: telegram'
 assert_contains "$TMP/menu-configure.out" 'Telegram test message sent.'
-assert_contains "$TMP/menu-configure.out" 'Upgraded security-update-notify.'
+assert_contains "$TMP/menu-configure.out" 'Updated notification settings.'
+assert_eq "$(sha256sum /usr/local/sbin/security-update-notify | awk '{print $1}')" "$binary_sha" "configure left runtime unchanged"
+[[ -e "$MOCK_STATE/timer-active" ]] || fail "configuration stopped the active timer"
 assert_not_contains "$TMP/menu-configure.out" "$menu_config_secret"
 assert_eq "$(api_count telegram_get_me)" 1 "menu configure Telegram getMe count"
 assert_eq "$(api_count telegram_send)" 1 "menu configure Telegram preflight send count"

@@ -677,21 +677,14 @@ func TestDependencyMetadataAbsenceIsDurableBeforeLiveUnlink(t *testing.T) {
 		markerPath     string
 		markerContents string
 		stablePath     string
-		persist        func(*Installer, installPlan, *backup) error
 	}{
 		{
 			name: "APT", release: "ID=debian\nVERSION_ID=13\n", markerPath: aptAbsentMarkerPath,
 			markerContents: aptAbsentMarkerContents, stablePath: aptStableBackupPath,
-			persist: func(installer *Installer, _ installPlan, b *backup) error {
-				return installer.persistAPTDependencyBaseline(b, true, true)
-			},
 		},
 		{
 			name: "DNF4", release: "ID=rocky\nVERSION_ID=9.6\n", markerPath: dnfAbsentMarkerPath,
 			markerContents: dnfAbsentMarkerContents, stablePath: dnfStableBackupPath,
-			persist: func(installer *Installer, plan installPlan, b *backup) error {
-				return installer.persistDNF4DependencyBaseline(plan, b, true)
-			},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -717,7 +710,8 @@ func TestDependencyMetadataAbsenceIsDurableBeforeLiveUnlink(t *testing.T) {
 			var interrupted any
 			func() {
 				defer func() { interrupted = recover() }()
-				_ = test.persist(installer, plan, b)
+				p, _ := policyForEngine(plan.profile.Engine)
+				_ = installer.persistDependencyBaseline(p, b, true)
 			}()
 			if interrupted == nil {
 				t.Fatal("metadata unlink was not interrupted")
@@ -772,6 +766,9 @@ func TestFinalTransactionCleanupIsIdempotentAfterPartialPrivateRemoval(t *testin
 				t.Fatal(err)
 			}
 			tx.journal.State = state
+			if state == transactionStateCommit {
+				write(t, root, BinaryPath, "installed-runtime", 0o755)
+			}
 			if err := tx.write(); err != nil {
 				t.Fatal(err)
 			}

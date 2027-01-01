@@ -287,6 +287,8 @@ latest_tag="$(gh api repos/xxvcc/security-update-notify/releases/latest --jq .ta
 
 正式 GitHub Release 的无部署权限 CI 完成后，`Mirror signed release` 才开始同步；该 CI 只是事件信号和纵深检查，不能自行授权发布。真正的部署门禁来自受保护默认分支的 workflow revision：自动路径按成功 CI 的固定 `head_sha` 检出源码，确认 tag 仍指向同一提交，并通过 GitHub compare API 证明发布提交和实际执行的 workflow revision 都属于当前受保护 `main` 的历史；手动修复还会在仓库内明确拒绝从 `refs/heads/main` 以外的 ref 触发。工作流的 `verify-release` runner 不持有 Environment：它先用默认分支固定的离线指纹和验证器重新校验精确资产集、归档、五架构 ELF 身份与静态链接；tag 的源码检出始终只作为不执行的数据，完成签名和归档校验后的五个运行时会在空环境、固定 PATH、有界超时和输出限制下以 `--version` 实际执行。只有该 runner 成功后，全新的 `verify-and-sync` runner 才取得仅允许 `main` 的 GitHub Environment 身份；它从头复验资产结构、规范 checksum、元数据、GPG、归档和引导器签名，但不执行任何发布载荷。
 
+手动修复时，受信验证器仅对 `v3.0.0`、`v3.0.1`、`v3.0.2` 和 `v3.1.0` 使用当时不含文档的精确归档清单。其他版本必须包含完整的 `docs/` 目录。两台 runner 都按指定标签核对精确文件清单、签名、校验和及元数据。只有第一台 runner 执行程序版本探针。
+
 部署 SSH 身份由 forced-command `rrsync` 限制，不能在镜像主机执行任意 shell 命令；部署身份只存在于受 `main` 限制的 Environment。`verify-and-sync` 使用仓库级全局 concurrency 串行所有镜像写入。部署 runner 从已验签归档提取 `sun.sh` 和公钥，复验脚本签名与版本 notation，上传不可变版本目录，并从 `dl.ll.cd` 回读完整版本化集合；随后再次查询 GitHub Latest。仅当目标仍是 Latest 时，才以单文件 `rsync --delay-updates` 更新稳定 `sun.sh` 并完成公网回读，再最后更新和回读 `latest.json`。手动重跑旧版本只补齐其版本目录，不会覆盖稳定入口或 Latest。
 
 `sun.sh` 与 `latest.json` 各自延迟替换，但两个文件不构成跨文件事务：若稳定脚本已经更新而后续步骤失败，公网可能暂时出现新 `sun.sh` 配旧 `latest.json`；更新发现仍停留在旧 manifest，维护者必须从 `main` 幂等重跑同一 tag。不要在前一个版本完成镜像和 canary 前发布下一个正式版本；GitHub concurrency 只保留一个 pending job，更晚的发布可能替换尚未开始的 pending job，此时必须手工补跑被替换的版本。仓库已经启用不可变 Release；每次镜像成功后以及每周一，独立 GitHub 托管 Ubuntu 22.04/24.04 真机 canary 会从两个公网源重新下载并实测验签、安装、doctor、dry-run、timer、卸载和 APT 配置恢复。

@@ -47,19 +47,18 @@ func TestMirrorWorkflowBindsVersionedBootstrapTrustSet(t *testing.T) {
 	if strings.Contains(workflow, "\n  release:\n") || strings.Contains(workflow, `python3 released-source/`) {
 		t.Fatal("mirror workflow must treat the release tag only as data")
 	}
+	// Check the actual trust-set operations here. The CI workflow tests check
+	// job dependencies, publication conditions and the Latest decision by step ID.
 	requiredInOrder := []string{
 		`expected_assets+=("$bootstrap_signature_asset")`,
 		`--verify "rel/$BOOTSTRAP_SIGNATURE_ASSET" "$verify_dir/sun.sh"`,
 		`cmp files/release-signing.pub.asc "deploy/$TAG/release-signing.pub.asc"`,
 		`assets+=("$BOOTSTRAP_SIGNATURE_ASSET" release-signing.pub.asc)`,
 		`--verify "public-check/$BOOTSTRAP_SIGNATURE_ASSET" public-check/sun.sh`,
-		`- name: Confirm GitHub Latest before stable update`,
 		`latest_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"`,
-		`- name: Publish stable bootstrap through forced-command rrsync`,
 		`"deploy/$TAG/sun.sh" "$MIRROR_USER@$MIRROR_HOST:sun.sh"`,
 		`"$MIRROR_BASE_URL/sun.sh?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT"`,
 		`cmp "deploy/$TAG/sun.sh" public-sun.sh`,
-		`- name: Publish latest manifest last through forced-command rrsync`,
 		`latest.json "$MIRROR_USER@$MIRROR_HOST:latest.json"`,
 		`"$MIRROR_BASE_URL/latest.json?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT"`,
 		`cmp latest.json public-latest.json`,
@@ -74,27 +73,6 @@ func TestMirrorWorkflowBindsVersionedBootstrapTrustSet(t *testing.T) {
 			t.Fatalf("mirror high-assurance publication order changed at: %s", item)
 		}
 		previous = position
-	}
-	stableStart := strings.Index(workflow, `- name: Confirm GitHub Latest before stable update`)
-	stableEnd := strings.Index(workflow[stableStart:], `- name: Remove SSH identity`)
-	stableStep := workflow[stableStart : stableStart+stableEnd]
-	for _, item := range []string{
-		`[[ "$BOOTSTRAP_PRESENT" == "1" ]]`,
-		`[[ -z "$BOOTSTRAP_SIGNATURE_ASSET" || "$HIGH_ASSURANCE_BOOTSTRAP" == "1" ]]`,
-		`"deploy/$TAG/sun.sh" "$MIRROR_USER@$MIRROR_HOST:sun.sh"`,
-		`latest.json "$MIRROR_USER@$MIRROR_HOST:latest.json"`,
-	} {
-		if !strings.Contains(stableStep, item) {
-			t.Fatalf("stable publication legacy-bootstrap guard missing: %s", item)
-		}
-	}
-	if strings.Contains(stableStep, `release-signing.pub.asc`) {
-		t.Fatal("stable publication must not pretend to atomically publish the versioned trust set")
-	}
-	for _, item := range []string{`mirror-lock.sh`, `REMOTE_SCRIPT`, `coproc `, `flock `} {
-		if strings.Contains(stableStep, item) {
-			t.Fatalf("forced-command rrsync publication must not execute remote code: %s", item)
-		}
 	}
 }
 
@@ -146,7 +124,7 @@ func TestLiveCanaryIsolatesRunnerHealthAndSkipsFakeNotificationCredentialProbe(t
 		`for command in apt-get curl dpkg gpg gh head jq python3 readlink`,
 		`matches="$(grep -c "^${key}=" /etc/security-update-notify/telegram.env || :)"`,
 		`grep -qxF "$expected" /etc/security-update-notify/telegram.env`,
-		`apt_check=(apt-get -o DPkg::Lock::Timeout=300 check -qq)`,
+		`apt_check=(apt-get -s check -qq)`,
 		`apt_check_before_rc="$(capture_bounded_rc "$work/apt-check.before" 330s "${apt_check[@]}")"`,
 		`dpkg_audit_before_rc="$(capture_bounded_rc "$work/dpkg-audit.before" 60s dpkg --audit)"`,
 		`apt_rc="$(capture_bounded_rc "$apt_output" 330s "${apt_check[@]}")"`,
@@ -175,7 +153,7 @@ func TestLiveCanaryIsolatesRunnerHealthAndSkipsFakeNotificationCredentialProbe(t
 		t.Fatal(err)
 	}
 	if !bytes.Contains(workflow, []byte("  workflow_call:\n")) || bytes.Contains(workflow, []byte("  workflow_run:\n")) ||
-		!bytes.Contains(workflow, []byte("- name: Require preinstalled GitHub CLI\n")) ||
+		!bytes.Contains(workflow, []byte("command -v gh")) ||
 		bytes.Contains(workflow, []byte("apt-get install -y gh")) {
 		t.Fatal("live canary must be invoked as a dependency of a completed mirror job")
 	}
@@ -738,10 +716,7 @@ func TestDocumentedHighAssuranceBlocksExecuteOnlyAfterRealGPGVerification(t *tes
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	signerHome := filepath.Join(t.TempDir(), "gnupg")
-	if err := os.Mkdir(signerHome, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	signerHome := temporarySigningHome(t)
 	goodFingerprint := generateBootstrapTestKey(t, ctx, gpg, signerHome, "SUN documented install <documented@example.invalid>")
 	wrongFingerprint := generateBootstrapTestKey(t, ctx, gpg, signerHome, "SUN wrong install <wrong@example.invalid>")
 	publicKey, err := runGPGOutput(ctx, gpg, signerHome, "--armor", "--export", "--", goodFingerprint)

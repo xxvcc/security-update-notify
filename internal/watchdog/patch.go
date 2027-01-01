@@ -34,6 +34,8 @@ type PatchInput struct {
 // Sig shares the existing HEALTH_SIG slot so the 11-field dedup wire format remains unchanged.
 type Patch struct {
 	RiskAttention      bool
+	StateError         bool
+	Urgent             bool // blocked updates and failing checks require daily reminders
 	UpdateAvailable    bool
 	Sig                string
 	TxtZH              string
@@ -62,6 +64,7 @@ func CheckPatch(in PatchInput) Patch {
 	}
 	blocked := sortUniqStrings(in.BlockedPackages)
 	if len(blocked) > 0 {
+		p.Urgent = true
 		reasons = append(reasons, StableReason("blocked-packages", blocked))
 		p.RiskAttention = true
 		zh = append(zh, "• 安全更新被 hold、versionlock 或 exclude 阻止："+summarize(blocked, 8))
@@ -76,6 +79,10 @@ func CheckPatch(in PatchInput) Patch {
 			continue
 		}
 		seenIssues[issue] = true
+		if issue.Code == "patch-state-write" {
+			p.StateError = true
+		}
+		p.Urgent = true
 		add(issue.Code, issue.ZH, issue.EN)
 	}
 	if in.RestartAlertDays > 0 && in.RebootAgeDays >= in.RestartAlertDays {

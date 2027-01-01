@@ -149,12 +149,15 @@ func TestMenuDispatchesFixedArguments(t *testing.T) {
 		input string
 		want  []string
 	}{
+		{name: "status", input: "s\n0\n", want: []string{"status", "--lang", "en"}},
 		{name: "preview", input: "1\n0\n", want: []string{"run", "--dry-run", "--lang", "en"}},
 		{name: "immediate check", input: "2\ny\n0\n", want: []string{"run", "--wait-lock", "60", "--lang", "en"}},
 		{name: "doctor", input: "3\n0\n", want: []string{"doctor", "--wait-lock", "60", "--lang", "en"}},
 		{name: "configure", input: "4\n", want: []string{"configure", "notifications", "--lang", "en"}},
 		{name: "normal notification", input: "5\n1\nyes\n0\n", want: []string{"test", "--send-test", "--no-dedupe", "--lang", "en"}},
 		{name: "reboot notification", input: "5\n2\ny\n0\n", want: []string{"test", "--simulate-reboot", "--no-dedupe", "--lang", "en"}},
+		{name: "Telegram only", input: "5\n3\ny\n0\n", want: []string{"test", "--channel", "telegram", "--lang", "en"}},
+		{name: "Feishu only", input: "5\n4\ny\n0\n", want: []string{"test", "--channel", "feishu", "--lang", "en"}},
 		{name: "check upgrade", input: "6\n0\n", want: []string{"check-upgrade", "--lang", "en"}},
 		{name: "upgrade", input: "7\nYES\n", want: []string{"upgrade", "--lang", "en"}},
 		{name: "uninstall keep config", input: "8\n1\nYES\n", want: []string{"uninstall", "--lang", "en"}},
@@ -184,6 +187,7 @@ func TestMenuCancellationDoesNotDispatch(t *testing.T) {
 	}{
 		{name: "immediate check", input: "2\nn\n0\n"},
 		{name: "notification test", input: "5\n1\n\n0\n"},
+		{name: "channel test", input: "5\n4\nn\n0\n"},
 		{name: "upgrade mismatch", input: "7\nNO\n0\n"},
 		{name: "upgrade surrounding whitespace", input: "7\n YES \n0\n"},
 		{name: "upgrade extra carriage return", input: "7\nYES\r\r\n0\n"},

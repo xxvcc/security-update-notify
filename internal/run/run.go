@@ -35,6 +35,11 @@ type Input struct {
 	Patch   watchdog.Patch
 	EOL     watchdog.EOL
 
+	Compact       bool
+	Notice        string // optional confirmed recovery or periodic summary
+	Test          bool   // an explicit test is never a production all-clear
+	HealthEnabled bool
+	EOLEnabled    bool
 	SendOK        bool // --test-ok 或 NOTIFY_OK=1
 	NoDedupe      bool
 	RecoveryKnown bool // every enabled probe can establish a real recovery
@@ -42,16 +47,18 @@ type Input struct {
 
 // Output 是决策结果。
 type Output struct {
-	Fields     dedup.Fields
-	Attention  bool   // reboot || restart_attention || health || eol
-	Send       bool   // 是否发送（有关注，或无关注但 SendOK）
-	Message    string // 要发送的正文（Send=false 时为空）
-	FeishuCard []byte // 飞书 JSON 2.0 卡片（Send=false 时为空）
+	RecoveryKnown bool
+	Lang          i18n.Lang
+	Fields        dedup.Fields
+	Attention     bool   // reboot || restart_attention || health || eol
+	Send          bool   // 是否发送（有关注，或无关注但 SendOK）
+	Message       string // 要发送的正文（Send=false 时为空）
+	FeishuCard    []byte // 飞书 JSON 2.0 卡片（Send=false 时为空）
 }
 
 // Assemble 保留 2.x 运行时的决策与消息组装契约：
 // 关注 = 需要整机重启 或 服务重启关注 或 机制异常 或 已过 EOL（pending 与临近 EOL 仅信息，不触发）。
-// 有关注 -> 告警正文并发送；无关注 -> 仅当 SendOK 才发 OK 正文，否则静默不发。
+// 正常通知需明确确认恢复。显式测试使用单独的标识和投递记录。
 func Assemble(in Input) Output {
 	fields := dedup.Fields{
 		Host:             in.Host,
@@ -68,13 +75,19 @@ func Assemble(in Input) Output {
 	}
 	attention := in.Restart.RebootRequired || in.Restart.RestartAttention || fields.HealthAttention || in.EOL.Attention
 
-	out := Output{Fields: fields, Attention: attention}
-	if !attention && !in.SendOK {
+	out := Output{Fields: fields, Attention: attention, RecoveryKnown: in.RecoveryKnown, Lang: in.NotifyLang}
+	if !attention && ((!in.SendOK && in.Notice == "") || (!in.Test && !in.RecoveryKnown)) {
 		return out // 静默：无关注且不要求 OK 通知
 	}
 	out.Send = true
 	message := notify.Message{
+		Compact: in.Compact, Notice: in.Notice, Urgent: in.Patch.Urgent || in.Health.Attention || in.EOL.Attention,
 		Alert:            attention,
+		Test:             in.Test,
+		HealthEnabled:    in.HealthEnabled,
+		HealthKnown:      in.Pending.Known && in.Restart.ProbeIssue == "",
+		EolEnabled:       in.EOLEnabled,
+		EolKnown:         in.EOL.Known,
 		Lang:             in.NotifyLang,
 		Version:          in.Version,
 		Host:             in.Host,
@@ -85,7 +98,8 @@ func Assemble(in Input) Output {
 		Kernel:           in.Kernel,
 		Now:              in.Now,
 		RebootRequired:   in.Restart.RebootRequired,
-		RestartAttention: in.Restart.RestartAttention,
+		RestartAttention: in.Restart.ServiceRestart(),
+		KernelAttention:  in.Restart.KernelAttention,
 		RebootPkgs:       in.Restart.RebootPkgs,
 		RestartSummary:   in.Restart.RestartSummary,
 		HealthTxtZH:      in.Health.TxtZH,

@@ -39,6 +39,9 @@ type RootFS struct {
 	// consistency boundary. Production instances leave it nil.
 	beforeAtomicPublish func(directory *os.File, temporary string) error
 
+	// Tests can fail the durability step after the rename is visible.
+	beforeAtomicDirectorySync func(directory *os.File, destination string) error
+
 	// Tests use this hook to observe or fail the durability boundary after a
 	// removal. Production instances leave it nil.
 	beforeRemovalDirectorySync func(directory *os.File) error

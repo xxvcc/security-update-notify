@@ -864,15 +864,28 @@ func TestMaybeSignRejectsIncompleteOrUnsafeNotationBeforeGPG(t *testing.T) {
 	}
 }
 
+// Without a user runtime directory, gpg-agent creates its Unix sockets
+// inside the keyring directory. A full test name can exceed the socket limit.
+func temporarySigningHome(t *testing.T) string {
+	t.Helper()
+	home, err := os.MkdirTemp("", "sun-gpg-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(home); err != nil {
+			t.Errorf("clean up temporary signing home: %v", err)
+		}
+	})
+	return home
+}
+
 func TestMaybeSignAuthenticatesArbitraryReleaseArtifact(t *testing.T) {
 	gpg, err := exec.LookPath("gpg")
 	if err != nil {
 		t.Skip("gpg unavailable")
 	}
-	home := filepath.Join(t.TempDir(), "gnupg")
-	if err := os.Mkdir(home, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	home := temporarySigningHome(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	identity := "SUN bootstrap test <sun-bootstrap@example.invalid>"
@@ -962,10 +975,7 @@ func TestMaybeSignRejectsSigningSubkeyAbsentFromPublishedKey(t *testing.T) {
 	if err != nil {
 		t.Skip("gpg unavailable")
 	}
-	home := filepath.Join(t.TempDir(), "gnupg")
-	if err := os.Mkdir(home, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	home := temporarySigningHome(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	identity := "SUN unpublished subkey test <sun-unpublished-subkey@example.invalid>"

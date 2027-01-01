@@ -58,7 +58,7 @@ SUN automates security updates and turns the states that genuinely need an admin
 - Checks automatic-update policy, timer activation, repository metadata, and package-manager consistency.
 - Provides a single-language Chinese or English interface and notifications.
 - Supports interactive setup, config reuse, non-interactive deployment, and signed self-upgrade.
-- Defaults to at most one repeated alert per day; once-only and every-N-days modes are available.
+- New installs use daily reminders for critical issues, three-day reminders for routine maintenance, and one notice per SUN release.
 - Makes only required outbound HTTPS requests, with no web panel or remote command endpoint.
 
 ## How it works
@@ -136,6 +136,15 @@ installer creates `/usr/local/sbin/sun` only when that path is absent. If anothe
 the installer preserves that object and prints a warning; use the full menu entrypoint above. See
 [Operations and recovery](docs/operations.en.md#interactive-menu) for menu actions, confirmations, and exit behavior.
 
+Inspect the local timer, last check, consecutive failures and delivery history without network requests. A channel test sends one labeled message to the selected target without running system diagnostics.
+
+```bash
+sudo sun status
+sudo security-update-notify status --json
+sudo security-update-notify test --channel telegram
+sudo security-update-notify test --channel feishu
+```
+
 Run diagnostics now:
 
 ```bash
@@ -194,7 +203,9 @@ See [.env.example](.env.example) for the complete example and defaults. Common s
 | `NOTIFY_CHANNELS` | `telegram` | `telegram`, `feishu`, or both |
 | `NOTIFY_LANG` | `zh` | notification language |
 | `INCLUDE_PUBLIC_IP` | `1` | include the egress IP in notifications |
-| `DEDUP_MODE` | `daily` | `once`, `daily`, or `interval` |
+| `NOTIFY_RECOVERY` | `0` | Notify previously alerted recipients after confirmed recovery |
+| `SUMMARY_DAYS` | `0` | Days between healthy summaries, 0 disables |
+| `DEDUP_MODE` | `tiered` | `tiered`, `once`, `daily`, or `interval` |
 | `PENDING_ALERT_DAYS` | `3` | age before a persistent patch backlog alerts |
 | `RESTART_ALERT_DAYS` | `7` | age before a restart requirement escalates |
 | `CHECK_UPDATE_HEALTH` | `1` | check policy, package state, and repository health |

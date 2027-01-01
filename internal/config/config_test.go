@@ -339,3 +339,28 @@ func TestLoadAtRemainsBoundToValidatedDirectory(t *testing.T) {
 		t.Fatalf("directory replacement changed loaded config to %q", got)
 	}
 }
+
+func TestUpgradeReaderAndExplicitEnvBoundaries(t *testing.T) {
+	const legacy = "export HOST_LABEL='first'\r\nlegacy\n_OLD=opt\nbad-key=x\nHOST_LABEL=final\n"
+	m, err := ReadForUpgrade(strings.NewReader(legacy))
+	if err != nil || len(m) != 1 || m["HOST_LABEL"] != "final" {
+		t.Fatalf("legacy migration: %v, %v", m, err)
+	}
+	if _, err := parse(strings.NewReader(legacy)); err == nil {
+		t.Fatal("runtime accepted malformed legacy config")
+	}
+	var seen []string
+	apply := func(k, v string) error { seen = append(seen, k+"="+v); return nil }
+	if err := ScanEnv(strings.NewReader("HOST_LABEL='first'\r\nCHECK_TIME=06:14\nHOST_LABEL=last\n"), apply); err != nil || strings.Join(seen, ",") != "HOST_LABEL=first,CHECK_TIME=06:14,HOST_LABEL=last" {
+		t.Fatalf("env order: %v, %v", seen, err)
+	}
+	if err := ScanEnv(strings.NewReader(legacy), apply); err == nil {
+		t.Fatal("accepted malformed env")
+	}
+	if err := ScanEnv(strings.NewReader("HOST_LABEL="+strings.Repeat("a", 1<<20)), apply); err == nil {
+		t.Fatal("oversize env line")
+	}
+	if IsKey("CHECK_TIME") || IsKey("FEISHU_APP_SECRET") {
+		t.Fatal("installer-only key in runtime")
+	}
+}

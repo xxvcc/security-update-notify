@@ -11,6 +11,7 @@ import (
 
 	"github.com/xxvcc/security-update-notify/internal/backend"
 	"github.com/xxvcc/security-update-notify/internal/config"
+	"github.com/xxvcc/security-update-notify/internal/dpkgstatus"
 	"github.com/xxvcc/security-update-notify/internal/i18n"
 	"github.com/xxvcc/security-update-notify/internal/osrel"
 	"github.com/xxvcc/security-update-notify/internal/sysexec"
@@ -88,7 +89,17 @@ func Doctor(cfg *config.Config, opts DoctorOpts) int {
 	if systemdQuery.Available() {
 		say(out, lang, "正常：systemd 存在", "OK systemd present")
 		if systemdQuery.IsEnabled("security-update-notify.timer") {
-			say(out, lang, "正常：timer 已启用", "OK timer enabled")
+			state, read := systemdQuery.ShowValue("security-update-notify.timer", "ActiveState")
+			switch {
+			case !read || state == "":
+				say(out, lang, "未知：无法确认 SUN 定时器运行状态", "UNKNOWN SUN timer activity could not be confirmed")
+				ok = false
+			case state != "active":
+				say(out, lang, "失败：SUN 定时器已启用但未运行", "FAIL SUN timer enabled but not active")
+				ok = false
+			default:
+				say(out, lang, "正常：timer 已启用且正在运行", "OK timer enabled and active")
+			}
 		} else {
 			say(out, lang, "警告：timer 未启用", "WARN timer not enabled")
 			ok = false
@@ -354,6 +365,12 @@ func doctorPendingState(be string, backendReady, healthEnabled bool, pending wat
 	if !backendReady {
 		return doctorCheckUnknown
 	}
+	if !pending.Known {
+		if !healthEnabled && pending.Count == 0 {
+			return doctorCheckSkipped
+		}
+		return doctorCheckUnknown
+	}
 	var unknownReasons []string
 	if healthEnabled {
 		switch be {
@@ -417,12 +434,7 @@ func doctorAPTDependencies(out io.Writer, lang i18n.Lang, look func(string) bool
 }
 
 func dpkgStatusIsInstalled(output string) bool {
-	for _, line := range strings.Split(output, "\n") {
-		if strings.TrimSpace(line) == "Status: install ok installed" {
-			return true
-		}
-	}
-	return false
+	return dpkgstatus.Installed(output)
 }
 
 func fileReadable(p string) bool {

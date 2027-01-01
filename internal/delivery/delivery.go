@@ -4,6 +4,7 @@ package delivery
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -44,4 +45,21 @@ func ParseChannels(raw string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// NormalizeSelection is for explicit configuration. Only the runtime reader
+// may substitute Telegram for a missing legacy channel list.
+func NormalizeSelection(raw string) (string, error) {
+	raw = strings.Join(strings.Fields(raw), "")
+	if raw == "" {
+		return "", fmt.Errorf("receiving platforms cannot be empty")
+	}
+	names, err := ParseChannels(raw)
+	if err != nil {
+		return "", err
+	}
+	if slices.Contains(names, "telegram") && slices.Contains(names, "feishu") {
+		return "telegram,feishu", nil
+	}
+	return strings.Join(names, ","), nil
 }

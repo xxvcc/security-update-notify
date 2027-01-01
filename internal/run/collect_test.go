@@ -71,12 +71,17 @@ func TestUbuntu2004IgnoresGenericSupportEndWithoutESM(t *testing.T) {
 }
 
 func TestCollectTestModeOrchestratesPackageCollection(t *testing.T) {
-	t.Run("dnf truncates reboot package details", func(t *testing.T) {
+	t.Run("dnf keeps the simulation separate from real pending packages", func(t *testing.T) {
 		dir := t.TempDir()
 		var output strings.Builder
 		output.WriteString("if [ \"$1\" = \"--version\" ]; then printf '%s\\n' '4.14.0'; exit 0; fi\n")
+		output.WriteString("case \"$*\" in *'check-update --security')\n")
 		for i := 0; i < 45; i++ {
-			fmt.Fprintf(&output, "printf 'RHSA-2026:%04d Important/Sec. package%02d.x86_64\\n'\n", i, i)
+			fmt.Fprintf(&output, "echo 'package%02d.x86_64 1-1 baseos'\n", i)
+		}
+		output.WriteString("exit 100 ;; esac\n")
+		for i := 0; i < 45; i++ {
+			fmt.Fprintf(&output, "echo 'RHSA-2026:%04d Important/Sec. package%02d-1-1.x86_64'\n", i, i)
 		}
 		writeTestCommand(t, dir, "dnf", output.String())
 		writeTestCommand(t, dir, "uname", "printf '%s\\n' '6.12-test'\n")
@@ -103,9 +108,17 @@ func TestCollectTestModeOrchestratesPackageCollection(t *testing.T) {
 		if in.Pending.Count != 45 || len(in.Pending.Packages) != 45 {
 			t.Fatalf("pending=%d packages=%d", in.Pending.Count, len(in.Pending.Packages))
 		}
-		pkgs := strings.Split(in.Restart.RebootPkgs, "\n")
-		if len(pkgs) != 40 || pkgs[0] != "package00.x86_64" || pkgs[39] != "package39.x86_64" {
-			t.Fatalf("truncated reboot packages (%d): first=%q last=%q", len(pkgs), pkgs[0], pkgs[len(pkgs)-1])
+		out := Assemble(in)
+		for _, message := range []string{out.Message, string(out.FeishuCard)} {
+			if !strings.Contains(message, "TEST-MODE") || !strings.Contains(message, "Do not reboot") || strings.Contains(message, "sudo reboot") {
+				t.Fatalf("missing simulation marker or unsafe advice: %s", message)
+			}
+		}
+		// Only a real observation should attach the capped list of pending packages.
+		real := Collect(cfg, Flags{NoStateWrites: true})
+		pkgs := strings.Split(real.Restart.RebootPkgs, "\n")
+		if len(pkgs) != 40 || pkgs[0] != "package00-1-1.x86_64" || pkgs[39] != "package39-1-1.x86_64" {
+			t.Fatalf("truncated reboot packages: %v", pkgs)
 		}
 		if !in.Restart.RebootRequired || !in.Restart.RestartAttention || !in.SendOK {
 			t.Fatalf("test flags were not preserved: restart=%+v sendOK=%v", in.Restart, in.SendOK)

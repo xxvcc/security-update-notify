@@ -1,7 +1,6 @@
 package run
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 	"github.com/xxvcc/security-update-notify/internal/dedup"
 	"github.com/xxvcc/security-update-notify/internal/delivery"
 	"github.com/xxvcc/security-update-notify/internal/filetrust"
+	"github.com/xxvcc/security-update-notify/internal/i18n"
 	"github.com/xxvcc/security-update-notify/internal/lock"
 	"github.com/xxvcc/security-update-notify/internal/textsafe"
 )
@@ -29,6 +29,25 @@ type DryRunFlags struct {
 	RequireLock bool
 	LockWait    time.Duration
 	LockHeld    bool
+}
+
+func (f DryRunFlags) recordsRunHistory() bool {
+	return !f.DryRun && !f.TestOK && !f.TestReboot && !f.NoStateWrites
+}
+
+// RecordConfigFailure covers failures before collection starts. Only a caller
+// already holding the execution lock may change the normal run history.
+func RecordConfigFailure(f DryRunFlags) {
+	if !f.LockHeld || !f.recordsRunHistory() {
+		return
+	}
+	rec, err := beginRunStatus(time.Now())
+	if err == nil {
+		err = rec.finish(nil, "config_error", 2, time.Now())
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Cannot save run history:", err)
+	}
 }
 
 // AcquireExecutionLock applies the runtime's public lock contract. Default contention is a quiet success;
@@ -84,20 +103,26 @@ func inheritedExecutionLock() (release func(), present bool, err error) {
 // Execute 跑完整的 检查→通知→去重→落盘 流程，返回进程退出码。复刻运行时末尾的决策、日志事件与退出码：
 // 0=成功/无关注/静默OK/去重抑制/默认模式下的锁竞争；1=发送失败；2=配置错误；
 // 75=显式 --wait-lock 超时（安装器据此拒绝把“未发送”误判为验证成功）。
-func Execute(cfg *config.Config, f DryRunFlags) int {
+func Execute(cfg *config.Config, f DryRunFlags) (code int) {
 	if f.DryRun {
 		flags := f.Flags
 		flags.NoStateWrites = true
-		out := Assemble(Collect(cfg, flags))
-		fmt.Print(renderDryRun(out))
+		in := Collect(cfg, flags)
+		out := Assemble(in)
+		if f.Lang != "" {
+			out.Lang = i18n.Display(f.Lang, cfg.Get("NOTIFY_LANG"))
+		}
+		batch := notificationBatch{cfg: cfg, in: in, out: out, flags: flags, now: time.Now().Unix()}
+		fmt.Println(batch.preview())
 		return 0
 	}
+
 	channels, err := configuredChannels(cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Invalid NOTIFY_CHANNELS: "+err.Error())
+		RecordConfigFailure(f)
 		return 2
 	}
-
 	// 单实例锁（与 Bash 一样尽早获取，抢不到说明已有实例在跑，静默退出 0）。
 	if err := filetrust.EnsureDirectory(stateDirPath(), os.Geteuid()); err != nil {
 		fmt.Fprintln(os.Stderr, "state directory error: "+err.Error())
@@ -111,133 +136,68 @@ func Execute(cfg *config.Config, f DryRunFlags) int {
 		defer release()
 	}
 
-	in := Collect(cfg, f.Flags)
-	// 不支持的后端（既非 apt 也非 dnf，例如无法识别的发行版 -> auto=unknown）：复刻运行时的 exit 2。
+	var rec *runStatusRecorder
+	var in *Input
+	decision := "config_error"
+	if f.recordsRunHistory() {
+		var err error
+		rec, err = beginRunStatus(time.Now())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Cannot start run history:", err)
+		}
+		defer func() {
+			if finishErr := rec.finish(in, decision, code, time.Now()); finishErr != nil {
+				fmt.Fprintln(os.Stderr, "Cannot save run history:", finishErr)
+				err = finishErr
+			}
+			if err != nil && code == 0 {
+				code = 1
+			}
+		}()
+	}
+	collected := Collect(cfg, f.Flags)
+	in = &collected
 	if in.Backend != "apt" && in.Backend != "dnf" {
+		decision = "unsupported_backend"
 		fmt.Fprintf(os.Stderr, "不支持的后端 / Unsupported backend: %s\n", in.Backend)
 		return 2
 	}
-	out := Assemble(in)
-	backend, host := in.Backend, in.Host
-
-	if !out.Attention {
-		logEvent(fmt.Sprintf("check ok backend=%s host=%s no_attention=1 pending_sec=%d", backend, host, in.Pending.Count))
-		if in.RecoveryKnown && !f.NoStateWrites && !f.TestOK && !f.TestReboot {
-			// The execution lock remains held. Record a resolved episode for
-			// each channel without claiming another message was delivered.
-			failed := false
-			for _, name := range channels {
-				if err := channelStore(name).MarkRecovered(out.Hash()); err != nil {
-					failed = true
-					fmt.Fprintf(os.Stderr, "%s recovery state could not be persisted: %v\n", channelLabel(name), err)
-				}
-			}
-			if failed {
-				return 1
-			}
-		}
-		if !out.Send { // 无关注且未要求 OK 通知：静默
-			logEvent(fmt.Sprintf("silent ok backend=%s host=%s", backend, host))
-			return 0
-		}
-	} else {
-		logEvent(alertLogLine(in))
+	out := Assemble(*in)
+	if !out.Attention && !in.RecoveryKnown && !in.Test {
+		decision = "unknown"
+		logEvent(fmt.Sprintf("check unknown backend=%s host=%s recovery_unconfirmed=1", in.Backend, in.Host))
+		return 0
 	}
-
-	message := delivery.Message{Text: out.Message, FeishuCard: out.FeishuCard}
-	return deliverChannels(cfg, channels, message, out.Hash(), backend, host,
-		in.Restart.RebootRequired, in.Restart.RestartAttention, f.NoDedupe, time.Now().Unix(), senderFor)
+	if out.Attention {
+		logEvent(alertLogLine(*in))
+	} else {
+		logEvent(fmt.Sprintf("check ok backend=%s host=%s no_attention=1 pending_sec=%d", in.Backend, in.Host, in.Pending.Count))
+	}
+	batch := notificationBatch{cfg: cfg, in: *in, out: out, flags: f.Flags, now: time.Now().Unix(), record: rec, factory: senderFor, lookup: fetchPublicIP}
+	decision, code = batch.send(channels, dedup.Hash(maintenanceFields(out, *in)))
+	return code
 }
 
 func renderDryRun(out Output) string {
 	text := "HASH\t" + out.Hash() + "\n"
 	if out.Send {
 		text += textsafe.Multiline(out.Message)
+	} else if !out.RecoveryKnown {
+		text += out.Lang.Pick("本次检查结果不完整，无法确认恢复。请运行 sudo security-update-notify doctor。", "Check incomplete. Recovery is unconfirmed. Run sudo security-update-notify doctor.")
+	} else {
+		text += out.Lang.Pick("本次检查正常，无需发送告警。", "Check complete. No alert needed.")
 	}
 	return text
 }
 
 func alertLogLine(in Input) string {
 	return fmt.Sprintf("alert backend=%s host=%s reboot=%s svc_attn=%s health=%s patch=%s update=%s eol=%s pending_sec=%d",
-		in.Backend, in.Host, b01(in.Restart.RebootRequired), b01(in.Restart.RestartAttention),
+		in.Backend, in.Host, b01(in.Restart.RebootRequired), b01(in.Restart.ServiceRestart()),
 		b01(in.Health.Attention), b01(in.Patch.RiskAttention), b01(in.Patch.UpdateAvailable),
 		b01(in.EOL.Attention), in.Pending.Count)
 }
 
 type senderFactory func(*config.Config, string) (delivery.Sender, error)
-
-func deliverChannels(cfg *config.Config, channels []string, message delivery.Message, curHash, backend, host string,
-	rebootRequired, restartAttention, noDedupe bool, now int64, factory senderFactory,
-) int {
-	mode := orDefault(cfg.Get("DEDUP_MODE"), "daily")
-	configFailed := false
-	sendFailed := false
-	type pendingDelivery struct {
-		name              string
-		store             *dedup.Store
-		sender            delivery.Sender
-		targetFingerprint string
-	}
-	var pending []pendingDelivery
-	for _, name := range channels {
-		store := channelStore(name)
-		targetFingerprint, err := channelTargetFingerprint(cfg, name)
-		if err != nil {
-			configFailed = true
-			logEvent(fmt.Sprintf("%s failed backend=%s host=%s reason=config", name, backend, host))
-			fmt.Fprintf(os.Stderr, "%s configuration failed: %v\n", channelLabel(name), err)
-			continue
-		}
-		lastHash, lastSent := store.ReadLast()
-		targetStatus := store.ReadTargetStatus(targetFingerprint)
-		shouldSend := dedup.ShouldSend(noDedupe, curHash, lastHash, lastSent, now, mode, dedupInterval(cfg))
-		if targetStatus == dedup.TargetLegacy && !shouldSend {
-			if err := store.AdoptLegacyTarget(targetFingerprint); err != nil {
-				sendFailed = true
-				logEvent(fmt.Sprintf("%s state failed backend=%s host=%s reason=target-migration", name, backend, host))
-				fmt.Fprintf(os.Stderr, "%s delivery target state could not be migrated: %v\n", channelLabel(name), err)
-				continue
-			}
-		}
-		if targetStatus != dedup.TargetChanged && !shouldSend {
-			logEvent(fmt.Sprintf("dedup suppressed channel=%s backend=%s host=%s mode=%s hash=%s", name, backend, host, mode, curHash))
-			continue
-		}
-		sender, err := factory(cfg, name)
-		if err != nil {
-			configFailed = true
-			logEvent(fmt.Sprintf("%s failed backend=%s host=%s reason=config", name, backend, host))
-			fmt.Fprintf(os.Stderr, "%s configuration failed: %v\n", channelLabel(name), err)
-			continue
-		}
-		pending = append(pending, pendingDelivery{
-			name: name, store: store, sender: sender, targetFingerprint: targetFingerprint,
-		})
-	}
-	for _, item := range pending {
-		if err := item.sender.Send(context.Background(), message); err != nil {
-			sendFailed = true
-			logEvent(fmt.Sprintf("%s failed backend=%s host=%s", item.name, backend, host))
-			fmt.Fprintf(os.Stderr, "%s notification failed: %v\n", channelLabel(item.name), err)
-			continue
-		}
-		if err := item.store.WriteDelivery(curHash, now, item.targetFingerprint); err != nil {
-			sendFailed = true
-			logEvent(fmt.Sprintf("%s state failed backend=%s host=%s", item.name, backend, host))
-			fmt.Fprintf(os.Stderr, "%s notification was sent but delivery state could not be persisted: %v\n", channelLabel(item.name), err)
-			continue
-		}
-		logEvent(fmt.Sprintf("%s sent backend=%s host=%s reboot_required=%s restart_attention=%s hash=%s",
-			item.name, backend, host, b01(rebootRequired), b01(restartAttention), curHash))
-	}
-	if configFailed {
-		return 2
-	}
-	if sendFailed {
-		return 1
-	}
-	return 0
-}
 
 func channelTargetFingerprint(cfg *config.Config, name string) (string, error) {
 	switch name {

@@ -227,6 +227,10 @@ func NormalizeDNF5Pending(advisoryJSON, checkUpgradeOutput string) (string, erro
 	if err != nil {
 		return "", err
 	}
+	return normalizeDNFPending(advisories, upgrades)
+}
+
+func normalizeDNFPending(advisories []DNF5Advisory, upgrades []DNF5Upgrade) (string, error) {
 	advisoriesByKey := make(map[string][]DNF5Advisory)
 	for _, advisory := range advisories {
 		key := dnf5PackageKey(advisory.NEVRA)

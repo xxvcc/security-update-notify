@@ -174,7 +174,7 @@ const (
 // target. The pending marker is deliberately identity-free and forces another
 // attempt after an installer change, a confirmed recovery, or interrupted state commit.
 func (s *Store) ReadTargetStatus(current string) TargetStatus {
-	if !validFingerprint(current) {
+	if !ValidFingerprint(current) {
 		return TargetChanged
 	}
 	targetName, err := s.entryName(s.TargetFile)
@@ -203,7 +203,7 @@ func (s *Store) ReadTargetStatus(current string) TargetStatus {
 		return TargetChanged
 	}
 	stored := strings.TrimRight(string(b), "\n")
-	if !validFingerprint(stored) || stored != current {
+	if !ValidFingerprint(stored) || stored != current {
 		return TargetChanged
 	}
 	return TargetCurrent
@@ -214,7 +214,7 @@ func (s *Store) ReadTargetStatus(current string) TargetStatus {
 // eligible for delivery and is cleared only by WriteDelivery's durable commit.
 // Callers must hold the execution lock and prove recovery from real observations.
 func (s *Store) MarkRecovered(healthyHash string) error {
-	if !validFingerprint(healthyHash) {
+	if !ValidFingerprint(healthyHash) {
 		return fmt.Errorf("invalid healthy observation hash")
 	}
 	hashName, err := s.entryName(s.HashFile)
@@ -252,7 +252,7 @@ func (s *Store) MarkRecovered(healthyHash string) error {
 // existing hash/time policy has suppressed an alert, preserving upgrade
 // compatibility while closing the migration window for later target changes.
 func (s *Store) AdoptLegacyTarget(current string) error {
-	if !validFingerprint(current) {
+	if !ValidFingerprint(current) {
 		return fmt.Errorf("invalid delivery target fingerprint")
 	}
 	targetName, err := s.entryName(s.TargetFile)
@@ -292,7 +292,8 @@ func (s *Store) AdoptLegacyTarget(current string) error {
 	return nil
 }
 
-func validFingerprint(value string) bool {
+// ValidFingerprint checks the canonical lowercase representation of a stored digest.
+func ValidFingerprint(value string) bool {
 	if len(value) != sha256.Size*2 {
 		return false
 	}
@@ -394,7 +395,7 @@ func (s *Store) Write(hash string, now int64) error {
 // between the target, timestamp, and hash commits leaves evidence that forces a
 // retry instead of silently suppressing a message to a newly selected target.
 func (s *Store) WriteDelivery(hash string, now int64, targetFingerprint string) error {
-	if !validFingerprint(targetFingerprint) {
+	if !ValidFingerprint(targetFingerprint) {
 		return fmt.Errorf("invalid delivery target fingerprint")
 	}
 	hashName, err := s.entryName(s.HashFile)

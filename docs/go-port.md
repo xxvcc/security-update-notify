@@ -1,8 +1,8 @@
 # security-update-notify 3.x 全 Go 架构 / 3.x all-Go architecture
 
-本文记录 3.0.0 完成迁移后、持续加固到 3.2.1 的设计、Linux 兼容、恢复与发布约束。它描述当前实现，不是待办清单。
+本文记录 3.0.0 完成迁移后、持续加固到 3.5.0 的设计、Linux 兼容、恢复与发布约束。它描述当前实现，不是待办清单。
 
-This document records the design after the completed 3.0.0 migration and its hardening through 3.2.1,
+This document records the design after the completed 3.0.0 migration and its hardening through 3.5.0,
 including Linux compatibility, recovery, security, and release constraints. It describes the current implementation.
 
 ## 结论 / Bottom line
@@ -69,6 +69,8 @@ work when installation, diagnostics, or release packaging is interrupted.
 | 定时或手动检查 / scheduled or manual check | `security-update-notify run`（裸调用仍兼容为 run） |
 | 安装或复用配置升级 / install or config-preserving upgrade | `security-update-notify install` |
 | 消息通知设置 / notification settings | `security-update-notify configure notifications` |
+| 本机状态 / local status | `security-update-notify status [--json]` |
+| 单渠道测试 / single-channel test | `security-update-notify test --channel telegram` 或 `--channel feishu` |
 | 诊断 / diagnostics | `security-update-notify doctor` |
 | 检查新版 / check for a release | `security-update-notify check-upgrade` |
 | 验签自升级 / verified self-upgrade | `security-update-notify upgrade` |
@@ -98,7 +100,7 @@ internal/aptconfig/          APT 基线、缺失标记与 proof / APT baseline m
 internal/dnfconfig/          DNF4/DNF5 基线、缺失标记与 proof / DNF baseline metadata
 internal/dependencyproof/    依赖创建配置的内容绑定证明 / dependency-default proofs
 internal/watchdog/           补丁、策略、仓库、EOL 与版本提示 / maintenance policy
-internal/config/             schema 4、22 键兼容格式 / schema-4 config
+internal/config/             schema 4、24 个配置键 / schema-4 config, 24 keys
 internal/dedup/              每平台去重状态 / per-platform deduplication
 internal/telegram/           Telegram API
 internal/feishu/             飞书凭据、Directory 与 Card JSON 2.0 / Feishu integration
@@ -189,9 +191,10 @@ distributions, but the same doctor is a mandatory rollback-producing support gat
 3.0 不要求已装机器手工迁移配置或去重状态。以下约束由回归测试锁定：
 
 - 配置路径仍为 `/etc/security-update-notify/telegram.env`，名称仅为历史兼容。schema 固定为 4，写入
-  22 个白名单键、固定顺序和既有 shell-like quote 格式；默认用单引号，值含单引号时才用双引号，禁止
+  24 个白名单键、固定顺序和既有 shell-like quote 格式；默认用单引号，值含单引号时才用双引号，禁止
   同时含两种引号，不使用反斜杠/JSON 转义；文件权限为 `0600`。旧配置缺 `NOTIFY_CHANNELS` 时按
-  `telegram`，`DEDUP_MODE=always` 迁移为 `once`。
+  `telegram`，`DEDUP_MODE=always` 迁移为 `once`。3.5.0 写入的 `NOTIFY_RECOVERY` 和 `SUMMARY_DAYS`
+  默认均为 `0`。3.3.3 不接受这两个键，手工回退时须成套恢复旧程序、配置与凭据。
 - 仅当配置文件不存在时返回空配置，以兼容未安装状态；符号链接、非常规文件、超大文件、其它读取错误、
   畸形行、非法键、非白名单键、缺必需凭据或不支持后端均以配置错误 `2` fail-closed。
 - 布尔兼容语义刻意不完全统一：`INCLUDE_PUBLIC_IP`、`CHECK_UPDATE_HEALTH`、`CHECK_EOL` 和
@@ -205,6 +208,8 @@ distributions, but the same doctor is a mandatory rollback-producing support gat
 - needrestart 仅在 KCUR 与 KEXP 明确不同、KSTA 为 2/3 或出现任一 `NEEDRESTART-SVC:` 行时触发关注；
   KSTA=0、SESS 与 AUX 不触发。needs-restarting 先匹配明确“需要重启”文本，再匹配明确“不需要”文本，
   仅在都未匹配时把 rc=1 当作重启；其他非零退出不能误报重启。缺 `-s` 能力时只判断整机并给可见提示。
+- `status` 只查询本机状态。正式运行持锁更新 `status.json`，仅保留结构化结果和错误类别。模拟测试、预览与单渠道测试不会改写该记录。
+- 维护告警和 SUN 版本使用独立的去重记录。`reminders.<channel>.json` 绑定当前目标，记录告警、已通知的版本和摘要时间。更换目标后重新计算提醒。
 - 11 字段告警 hash 不加入接收人。每个渠道另存稳定目标指纹和无身份 pending 标记：Telegram 绑定 bot
   数字身份与 Chat ID，飞书绑定 App ID 与 `open_id`；只有成功发送才提交新指纹。去重文件继续原子写入，
   时间戳先于 hash，目标变更或中断提交都倾向重发。Telegram 与飞书有独立状态，双发部分失败只重试失败平台。
@@ -221,13 +226,22 @@ distributions, but the same doctor is a mandatory rollback-producing support gat
   systemd credential 或已验证的 root-only 普通文件进入内存；Directory v1 扫描只用于选人。更换 App ID
   时必须重新选择或显式提供接收人，不能跨应用复用 `open_id`。消息 POST 仅对明确 HTTP 429 或飞书业务
   限流码重试；传输错误、HTTP 408、5xx 和响应中断只返回临时失败，不在同一轮立即重发。
-- DNF5 的 JSON 安全公告必须与实际可执行的 `check-upgrade` 候选取交集；忽略 versionlock/exclude 的查询只使用单次命令选项，不修改持久 DNF 配置。DNF4 安装成功后只保留主 `dnf-automatic.timer` 启用，并禁用三个互斥变体；安装回滚恢复四个 unit 的精确原状态。
+- DNF5 的 JSON 安全公告必须与实际可执行的 `check-upgrade` 候选取交集；忽略 versionlock/exclude 的查询只使用单次命令选项，不修改持久 DNF 配置。
+- DNF4 默认启用 `dnf-automatic.timer`。若安装前已有 `/etc/dnf/automatic.conf`，且专用的
+  `dnf-automatic-install.timer` 已持久启用，安装器沿用该定时器，健康检查也会跟踪它。两种情况下均停用
+  其余三个冲突定时器。安装失败且回滚成功时，恢复四个单元原有的启用及运行状态。
 - 退出码保持 `0/1/2/75`：成功或无需动作 / 操作或发送失败 / 参数配置错误 / 显式锁等待超时。默认运行
   锁竞争仍安静返回成功，避免 timer 重叠产生噪声。
 
-Existing schema-4 config, notification text, and exit-code contracts remain compatible. The 11-field alert
-hash remains byte-identical; a separate per-channel fingerprint binds successful state to the stable recipient,
-and suppressed legacy target-less state adopts the current target without a fleet-wide resend. Age tracking
+Upgrades preserve schema-4 settings and existing reminder modes. Fresh installations use tiered reminders.
+Version 3.5.0 writes 24 keys. Version 3.3.3 rejects `NOTIFY_RECOVERY` and `SUMMARY_DAYS` even when both
+are `0`. A manual downgrade requires restoring the matching executable, configuration and credentials.
+DNF4 defaults to `dnf-automatic.timer`. With an existing `/etc/dnf/automatic.conf` and a persistently
+enabled `dnf-automatic-install.timer`, SUN keeps and monitors that dedicated timer instead.
+The 11-field hash format stays stable. Maintenance reminders exclude the SUN release signal, which has a
+separate per-channel record. A target fingerprint binds delivery history to the recipient. Suppressed
+legacy state adopts the current target without a fleet-wide resend. Local `status` reads the timer and
+structured run history. Previews and notification tests leave this history unchanged. Age tracking
 distinguishes present, absent, and unknown probe results so failures preserve prior observations. Delivery retries are intentionally narrower
 for side-effecting sends: ambiguous transport, HTTP 408, and 5xx failures return temporary failure without an
 immediate resend, while explicit rate limits remain retryable. The tests treat hash framing, newline details,

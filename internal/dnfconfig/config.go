@@ -8,9 +8,15 @@ import (
 	"strings"
 )
 
+// MaxAutomaticConfigBytes bounds both installed and generated automatic.conf files.
+const MaxAutomaticConfigBytes = 4 << 20
+
 // ParseStrict returns lower-cased section/key names and values. Ambiguous input is rejected so a
 // duplicate policy cannot look healthy to SUN while the package manager refuses to run it.
 func ParseStrict(data []byte) (map[string]string, error) {
+	if len(data) > MaxAutomaticConfigBytes {
+		return nil, fmt.Errorf("automatic.conf exceeds %d bytes (%d MiB)", MaxAutomaticConfigBytes, MaxAutomaticConfigBytes>>20)
+	}
 	if bytes.IndexByte(data, 0) >= 0 {
 		return nil, errors.New("DNF automatic configuration contains NUL data")
 	}

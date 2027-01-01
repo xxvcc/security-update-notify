@@ -235,7 +235,7 @@ func CollectAPTPending(out string) (Pending, bool) {
 		}
 		if aptSecuritySource(sources) {
 			p.Count++
-			packages = append(packages, strings.SplitN(name, ":", 2)[0])
+			packages = append(packages, name)
 		}
 	}
 	return finishPending(p, packages), complete
@@ -326,16 +326,18 @@ func BlockedAPT(normal, ignoreHold Pending, heldOutput string) []string {
 	normalSet := stringSet(normal.Packages)
 	heldSet := map[string]bool{}
 	for _, line := range strings.Split(heldOutput, "\n") {
-		name := strings.SplitN(strings.TrimSpace(line), ":", 2)[0]
+		name := strings.TrimSpace(line)
 		if name != "" {
 			heldSet[name] = true
 		}
 	}
 	var blocked []string
 	for _, name := range ignoreHold.Packages {
-		base := strings.SplitN(name, ":", 2)[0]
-		if heldSet[base] && !normalSet[base] {
-			blocked = append(blocked, base)
+		// APT qualifies foreign architectures, while an unqualified hold
+		// refers to the native package. Never collapse two architectures
+		// before comparing the normal and --ignore-hold simulations.
+		if heldSet[name] && !normalSet[name] {
+			blocked = append(blocked, name)
 		}
 	}
 	return sortUniqStrings(blocked)

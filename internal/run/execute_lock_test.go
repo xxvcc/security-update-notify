@@ -112,9 +112,25 @@ func TestAcquireExecutionLockRejectsMalformedInheritedDescriptor(t *testing.T) {
 }
 
 func TestExecuteRejectsInvalidChannelsBeforeCollection(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state")
+	t.Setenv("SECURITY_UPDATE_NOTIFY_STATE_DIR", state)
+	t.Setenv("SECURITY_UPDATE_NOTIFY_LOG_FILE", filepath.Join(t.TempDir(), "log"))
+	t.Setenv("SECURITY_UPDATE_NOTIFY_LOCK_FILE", filepath.Join(t.TempDir(), "lock"))
+	t.Cleanup(func() {
+		if _, err := os.Stat(state); !os.IsNotExist(err) {
+			t.Error("invalid request created state")
+		}
+	})
 	cfg := loadDeliveryConfig(t, "NOTIFY_CHANNELS=unsupported\n")
-	if got := Execute(cfg, DryRunFlags{LockHeld: true}); got != 2 {
-		t.Fatalf("Execute()=%d want 2", got)
+	for _, flags := range []DryRunFlags{
+		{}, // No lock has been acquired at this point.
+		{LockHeld: true, Flags: Flags{NoStateWrites: true}},
+		{LockHeld: true, Flags: Flags{TestOK: true}},
+		{LockHeld: true, Flags: Flags{TestReboot: true}},
+	} {
+		if got := Execute(cfg, flags); got != 2 {
+			t.Fatalf("Execute(%+v)=%d want 2", flags, got)
+		}
 	}
 }
 
@@ -197,7 +213,7 @@ func TestExecuteTelegramNetworkOutcome(t *testing.T) {
 			if requests != 1 {
 				t.Fatalf("requests=%d want 1", requests)
 			}
-			for _, name := range []string{"last-alert.sha256", "last-alert.sent_at"} {
+			for _, name := range []string{"last-alert.test-telegram.sha256", "last-alert.test-telegram.sent_at"} {
 				_, err := os.Stat(filepath.Join(stateDir, name))
 				if test.wantStored && err != nil {
 					t.Fatalf("successful send state %s missing: %v", name, err)
@@ -243,7 +259,10 @@ if [ "$*" = "--version" ]; then
   printf '%s\n' '4.14.0'
   exit 0
 fi
-printf '%s\n' 'RHSA-2026:0001 Important/Sec. openssl.x86_64'
+case "$*" in
+  *"check-update --security") echo 'openssl.x86_64 3.0-1.el9 baseos'; exit 100 ;;
+esac
+printf '%s\n' 'RHSA-2026:0001 Important/Sec. openssl-3.0-1.el9.x86_64'
 exit 0
 `)
 	writeTestCommand(t, dir, "uname", "printf '%s\\n' '6.12-merged'\n")

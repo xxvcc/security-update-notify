@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -33,22 +34,11 @@ const maxConfigBytes = 4 << 20
 
 const maxConfigValueBytes = 64 << 10
 
-// whitelist 是运行时 load_config_file 接受的配置键（非此集合的合法键 → fail-closed）。
-var whitelist = map[string]bool{
-	"TELEGRAM_BOT_TOKEN": true, "TELEGRAM_CHAT_ID": true, "HOST_LABEL": true, "PUBLIC_IP": true,
-	"INCLUDE_PUBLIC_IP": true, "NOTIFY_OK": true, "NOTIFY_UPGRADE": true, "DEDUP_MODE": true,
-	"DEDUP_INTERVAL_DAYS": true, "NOTIFY_LANG": true, "BACKEND": true, "CONFIG_VERSION": true,
-	"CHECK_UPDATE_HEALTH": true, "STALE_UPDATE_DAYS": true, "CHECK_EOL": true,
-	"PENDING_ALERT_DAYS": true, "RESTART_ALERT_DAYS": true,
-	"CHECK_SELF_UPDATE": true, "SELF_UPDATE_CHECK_DAYS": true,
-	"NOTIFY_CHANNELS": true, "FEISHU_APP_ID": true, "FEISHU_RECEIVE_ID": true,
-}
-
 // writeOrder 是安装器写 telegram.env 的固定键序（CONFIG_VERSION 在最前）。逐字节兼容的关键之一。
 var writeOrder = []string{
 	"CONFIG_VERSION", "NOTIFY_CHANNELS", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
 	"FEISHU_APP_ID", "FEISHU_RECEIVE_ID", "HOST_LABEL", "PUBLIC_IP",
-	"INCLUDE_PUBLIC_IP", "NOTIFY_OK", "NOTIFY_UPGRADE", "DEDUP_MODE", "DEDUP_INTERVAL_DAYS",
+	"INCLUDE_PUBLIC_IP", "NOTIFY_OK", "NOTIFY_UPGRADE", "NOTIFY_RECOVERY", "SUMMARY_DAYS", "DEDUP_MODE", "DEDUP_INTERVAL_DAYS",
 	"NOTIFY_LANG", "BACKEND", "CHECK_UPDATE_HEALTH", "STALE_UPDATE_DAYS", "CHECK_EOL",
 	"PENDING_ALERT_DAYS", "RESTART_ALERT_DAYS", "CHECK_SELF_UPDATE", "SELF_UPDATE_CHECK_DAYS",
 }
@@ -128,34 +118,73 @@ func loadAt(directory *os.File, name string, euid int) (*Config, error) {
 	return parse(bytes.NewReader(contents))
 }
 
+// IsKey uses the canonical writer schema for the runtime and both installer
+// input paths. Installation-only flags are handled separately by the CLI.
+func IsKey(key string) bool { return slices.Contains(writeOrder, key) }
+
 func parse(r io.Reader) (*Config, error) {
-	c := &Config{m: map[string]string{}}
+	values, err := readConfig(r, false)
+	if err != nil {
+		return nil, err
+	}
+	return &Config{m: values}, nil
+}
+
+// ReadForUpgrade tolerates obsolete keys and malformed legacy lines only when
+// migrating an existing installation. Runtime and explicit inputs stay strict.
+func ReadForUpgrade(r io.Reader) (map[string]string, error) { return readConfig(r, true) }
+
+func readConfig(r io.Reader, legacy bool) (map[string]string, error) {
+	values := make(map[string]string)
+	err := scan(r, maxConfigBytes, legacy, func(key, value string) error {
+		if !IsKey(key) {
+			if legacy {
+				return nil
+			}
+			return fmt.Errorf("unsupported config key: %q", key)
+		}
+		values[key] = value
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+// ScanEnv preserves the order of --env-file overrides, including duplicate
+// keys. The caller validates installer-only options and file ownership.
+func ScanEnv(r io.Reader, apply func(string, string) error) error {
+	return scan(r, 1<<20, false, apply)
+}
+
+func scan(r io.Reader, limit int, legacy bool, apply func(string, string) error) error {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), limit)
 	for sc.Scan() {
-		line := strings.TrimRight(sc.Text(), "\r") // ${line%$'\r'}
+		line := strings.TrimRight(sc.Text(), "\r")
 		if line == "" || isCommentLine(line) {
 			continue
 		}
-		line = strings.TrimPrefix(line, "export ") // 仅前缀恰为 "export " 才剥离
-		i := strings.IndexByte(line, '=')
-		if i < 0 {
-			return nil, fmt.Errorf("invalid config line (no '=')")
+		key, raw, ok := strings.Cut(strings.TrimPrefix(line, "export "), "=")
+		if !ok {
+			if legacy {
+				continue
+			}
+			return fmt.Errorf("invalid config line (no '=')")
 		}
-		key := dropSpace(line[:i]) // key="${key//[[:space:]]/}"
+		key = dropSpace(key)
 		if !keyRe.MatchString(key) {
-			return nil, fmt.Errorf("invalid config key: %q", key)
+			if legacy {
+				continue
+			}
+			return fmt.Errorf("invalid config key: %q", key)
 		}
-		val := parseValue(line[i+1:])
-		if !whitelist[key] {
-			return nil, fmt.Errorf("unsupported config key: %q", key)
+		if err := apply(key, parseValue(raw)); err != nil {
+			return err
 		}
-		c.m[key] = val
 	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	return c, nil
+	return sc.Err()
 }
 
 // isCommentLine 复刻 `^[[:space:]]*#`：跳过可选前导空白后首字符为 '#' 的行。
@@ -270,6 +299,10 @@ func Write(w io.Writer, values map[string]string) error {
 		switch k {
 		case "CONFIG_VERSION":
 			v = "4" // 始终写入当前 schema 版本，不沿用旧值
+		case "NOTIFY_RECOVERY", "SUMMARY_DAYS":
+			if v == "" {
+				v = "0"
+			}
 		case "NOTIFY_CHANNELS":
 			if v == "" {
 				v = "telegram" // 旧配置无此键时保持原有 Telegram 行为

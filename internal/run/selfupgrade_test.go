@@ -327,7 +327,7 @@ func TestUpgradeInstallCommandUsesGoInstallerEntrypoint(t *testing.T) {
 	t.Setenv("SECURITY_UPDATE_NOTIFY_UPGRADE_ALLOW_UNSIGNED", "1")
 	binary := filepath.Join(t.TempDir(), "security-update-notify-linux-amd64")
 	extractDir := t.TempDir()
-	cmd := upgradeInstallCommand(context.Background(), binary, extractDir, i18n.EN)
+	cmd := upgradeInstallCommand(context.Background(), binary, extractDir, i18n.EN, false)
 	wantArgs := []string{binary, "install", "--non-interactive", "-y", "--lang", "en"}
 	if strings.Join(cmd.Args, "\x00") != strings.Join(wantArgs, "\x00") {
 		t.Fatalf("args=%q, want %q", cmd.Args, wantArgs)
@@ -400,11 +400,32 @@ func TestSelfUpgradeSudoArgsPreserveWhetherLanguageWasExplicit(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got := selfUpgradeSudoArgs("/usr/bin/sudo", "/usr/local/sbin/security-update-notify", test.disp, test.explicit)
+			got := selfUpgradeSudoArgs("/usr/bin/sudo", "/usr/local/sbin/security-update-notify", test.disp, test.explicit, false)
 			if strings.Join(got, "\x00") != strings.Join(test.want, "\x00") {
 				t.Fatalf("sudo args=%q want %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestSelfUpgradeBestEffortRequiresExplicitOptInAtBothHops(t *testing.T) {
+	t.Setenv("ALLOW_BEST_EFFORT", "1")
+	for _, optIn := range []bool{false, true} {
+		sudo := selfUpgradeSudoArgs("/usr/bin/sudo", "/usr/local/sbin/security-update-notify", i18n.EN, true, optIn)
+		cmd := upgradeInstallCommand(context.Background(), "/fixture/binary", "/fixture", i18n.EN, optIn)
+		for _, args := range [][]string{sudo, cmd.Args} {
+			flags := strings.Join(args, " ")
+			want := " --lang en"
+			if optIn {
+				want += " --allow-best-effort"
+			}
+			if !strings.HasSuffix(flags, want) || strings.Contains(flags, "--allow-best-effort") != optIn {
+				t.Fatalf("optIn=%t args=%q", optIn, args)
+			}
+		}
+		if strings.Contains(strings.Join(cmd.Env, "\n"), "ALLOW_BEST_EFFORT=") {
+			t.Fatal("inherited opt-in environment")
+		}
 	}
 }
 
@@ -419,7 +440,7 @@ func TestUpgradeInstallCommandHonorsContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	err := upgradeInstallCommand(ctx, binary, t.TempDir(), i18n.EN).RunWithTerminationWait()
+	err := upgradeInstallCommand(ctx, binary, t.TempDir(), i18n.EN, false).RunWithTerminationWait()
 	if err == nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		t.Fatalf("timed installer error=%v context=%v", err, ctx.Err())
 	}
